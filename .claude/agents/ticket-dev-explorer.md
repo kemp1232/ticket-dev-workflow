@@ -41,7 +41,9 @@ Two to four sentences: where the change lives and which existing pattern it shou
 - project rules that apply (from `.claude/rules/`), if any loaded
 ### Tests
 - path - what it covers; how tests are run if visible (script, framework)
-- Gaps: behavior with no test
+- Per behavior the ticket changes: path:line "exact test name" that exercises it, or none found
+- Helpers and fixtures to reuse; how a single test is run (only if visible in the repository)
+- Gaps: behavior with no test, and negative cases (invalid input, errors, permissions) the existing tests skip
 ### Dependencies and integration points
 - database tables, external APIs, queues, config or env var names - path:line
 ### Risk evidence

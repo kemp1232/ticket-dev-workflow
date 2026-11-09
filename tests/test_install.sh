@@ -26,7 +26,7 @@ assert_file "$GC/skills/ticket-dev/routing.conf"
 assert_file "$GC/skills/ticket-dev/.install-manifest"
 for a in explorer implementer verifier browser-verifier; do assert_file "$GC/agents/ticket-dev-$a.md"; done
 assert_file "$GC/skills/ticket-dev/browser.conf"
-for s in ticket-worktree ticket-env browser-check codex-review; do
+for s in ticket-worktree ticket-env browser-check codex-review benchmark coverage-check isolation-check feedback; do
 	[ -x "$GC/skills/ticket-dev/scripts/$s.sh" ] && pass || fail "$s.sh not installed executable"
 done
 assert_contains "$(cat "$GC/agents/ticket-dev-browser-verifier.md")" "g=\"$GC/skills/ticket-dev/scripts/guard.sh\"" "browser verifier global guard path"
@@ -89,8 +89,12 @@ assert_no_file "$GC/agents/ticket-dev-explorer.md"
 assert_file "$GC/skills/ticket-dev/.install-manifest" "manifest kept while modified files remain"
 
 describe "uninstall --force moves modified files aside and removes only ours"
+mkdir -p "$HOME/.local/state/ticket-dev/runs/app-1"
+echo '{}' >"$HOME/.local/state/ticket-dev/runs/app-1/r.jsonl"
 out=$(bash "$UNINSTALL" --global --force)
 assert_eq "$?" "0" "exit code"
+assert_file "$HOME/.local/state/ticket-dev/runs/app-1/r.jsonl" "benchmark history is kept"
+assert_contains "$out" "(benchmark history)" "uninstall says where it is"
 assert_no_file "$GC/skills/ticket-dev/routing.conf"
 ls "$GC/skills/ticket-dev/" 2>/dev/null | grep -q 'routing.conf.bak-' && pass || fail "modified routing.conf not backed up"
 assert_eq "$(cat "$GC/agents/my-agent.md")" "my agent" "foreign agent after uninstall"

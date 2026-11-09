@@ -19,6 +19,8 @@ unset CLAUDE_CONFIG_DIR
 # Per-ticket temp dirs (ticket-env.sh) go inside the test's temp dir and vanish with it.
 export TICKET_DEV_TMP_BASE="$TEST_TMP/tmpbase"
 unset TICKET_DEV_LOG_DIR TICKET_DEV_PORT TICKET_DEV_TICKET
+# Benchmark history goes to the temporary HOME, never to the real state dir.
+unset XDG_STATE_HOME TICKET_DEV_STATE_DIR TICKET_DEV_BENCHMARK TICKET_DEV_BENCH_STALE_HOURS
 # Tests run inside Claude Code sessions too: never detect the real session process.
 unset CLAUDE_PID CLAUDE_CODE_SESSION_ID
 export TICKET_DEV_SESSION_PID=0

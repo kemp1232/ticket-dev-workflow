@@ -54,6 +54,22 @@ GPT review: `offer` when complexity is not LOW and uncertainty is high, or when 
 
 Keyword flags from triage that you neither confirm nor dismiss are counted as confirmed, so a risky ticket cannot be downgraded by omission.
 
+## Effort (only with `EFFORT_ROUTING=on`)
+
+Effort is a second, separate decision: the model stays what the route says. route.sh prints `effort=default` while the feature is off, or when Claude Code is older than 2.1.292 (no per-invocation `effort` on the Agent tool). Then pass no `effort` at all.
+
+| Subagent | Level |
+|---|---|
+| implementer (`effort`) | the route's `EFFORT_LIGHT` / `EFFORT_STANDARD` / `EFFORT_COMPLEX` (default low / medium / high). Raised one level on a non-complex route for high uncertainty, no existing pattern, open decisions or `concurrency`; HIGH risk always gets at least `EFFORT_COMPLEX` |
+| explorer (`explorer_effort`, from triage) | `EFFORT_LIGHT` when the fast path is allowed (narrow lookup), else `EFFORT_STANDARD` |
+| verifier (`verifier_effort`) | `EFFORT_STANDARD` for `broad` verification, else `EFFORT_LIGHT` |
+| browser verifier (`browser_verifier_effort`) | `EFFORT_COMPLEX` on the complex route, else `EFFORT_STANDARD` |
+
+- Levels only go up from the configured ones. A configuration with a lower level on a harder route is clamped upwards, with a warning.
+- Escalation re-runs route.sh, which recomputes effort. There is no separate effort retry, and effort is never lowered because a task is slow.
+- `effective_effort=unknown` in route.sh output is deliberate: a request is not proof. The guard hook records the level each subagent actually ran at (Claude Code's `effort.level` hook input, after model fallbacks, `maxEffortLevel` caps and `CLAUDE_CODE_EFFORT_LEVEL`), and `benchmark.sh report --runs` shows requested>applied.
+- A model without effort support (for example a pinned Haiku 4.5) ignores the level; route.sh says so in `effort_note`.
+
 ## Escalation and retries
 
 - The implementer fixes a failing check at most twice, then returns `ESCALATE`.

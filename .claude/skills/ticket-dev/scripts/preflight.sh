@@ -12,8 +12,17 @@ set -u
 
 # --session ID: the Claude Code session running /ticket-dev, used to tell this
 # session's claim on the checkout from another live session's.
+# --run ID: continue that benchmark run (the ticket moved into a worktree) instead of
+# starting a new one.
 SESSION=""
-[ "${1:-}" = --session ] && SESSION=${2:-}
+RUN=""
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--session) SESSION=${2:-}; shift ;;
+	--run) RUN=${2:-}; shift ;;
+	esac
+	shift
+done
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
@@ -153,7 +162,8 @@ if [ -n "$rules" ]; then
 else
 	echo "project rules: none (.claude/rules/)"
 fi
-bash "$SCRIPT_DIR/route.sh" --print-config --project-dir "$ROOT" 2>&1 | sed 's/^/  /' | sed '1s/^  /routing: /'
+rconf=$(bash "$SCRIPT_DIR/route.sh" --print-config --project-dir "$ROOT" 2>&1)
+printf '%s\n' "$rconf" | sed 's/^/  /' | sed '1s/^  /routing: /'
 bash "$SCRIPT_DIR/browser-check.sh" config --summary --project-dir "$ROOT" 2>&1 | head -n 3
 
 echo
@@ -161,6 +171,13 @@ echo "### Ticket environment (this checkout only; parallel worktrees each get th
 tenv=$(bash "$SCRIPT_DIR/ticket-env.sh" "$ROOT" 2>&1)
 printf '%s\n' "$tenv" | grep -E '^(ticket_id|worktree|main_checkout|branch|tmp|port)=' | tr '\n' ' ' | sed 's/ $//'
 echo
+# The temp dir lives in the checkout's git dir and is not cleared on reboot: drop old
+# logs and artifacts of this checkout only (never a running server's pid file).
+ttmp=$(printf '%s\n' "$tenv" | sed -n 's/^tmp=//p')
+[ -z "$ttmp" ] || find "$ttmp" -type f -mtime +14 ! -name server.pid ! -name benchmark-run -exec rm -f {} + 2>/dev/null
+isomode=$(printf '%s\n' "$rconf" | sed -n 's/^ISOLATION=//p')
+iso=$(bash "$SCRIPT_DIR/isolation-check.sh" --summary --project-dir "$ROOT" ${isomode:+--mode "$isomode"} 2>&1 | head -n 1)
+echo "$iso"
 if git -C "$ROOT" rev-parse --verify -q HEAD >/dev/null 2>&1; then
 	(cd "$ROOT" && bash "$SCRIPT_DIR/ticket-worktree.sh" claim ${SESSION:+--session "$SESSION"} 2>&1) | tr '\n' ' ' | sed 's/ $//'
 	echo
@@ -170,6 +187,16 @@ if git -C "$ROOT" rev-parse --verify -q HEAD >/dev/null 2>&1; then
 		;;
 	esac
 fi
+# Draft-PR publication: saved target and this checkout's state (offline; setup checks the remote).
+bash "$SCRIPT_DIR/pr-handoff.sh" status --summary 2>/dev/null </dev/null | head -n 1
+# Optional (FEEDBACK_HINTS=on): at most three categories developers reported on several
+# tickets of this repository. Counts and generic advice only, never the notes.
+if [ "$(printf '%s\n' "$rconf" | sed -n 's/^FEEDBACK_HINTS=//p')" = on ]; then
+	bash "$SCRIPT_DIR/feedback.sh" hints 2>/dev/null | head -n 3
+fi
+# Benchmark run of this ticket (local metrics, benchmark.sh report); never fails preflight.
+bench=$(printf '%s\n' "$rconf" | sed -n 's/^BENCHMARK_ENABLED=//p')
+echo "benchmark: $(bash "$SCRIPT_DIR/benchmark.sh" start --dir "$ROOT" --tmp "$ttmp" --isolation "$(printf '%s' "$iso" | sed -n 's/^isolation: mode=\([a-z]*\).*/\1/p')" --enabled "${bench:-on}" ${SESSION:+--session "$SESSION"} ${RUN:+--run "$RUN"} 2>/dev/null | head -n 1)"
 
 echo
 echo "### Verification candidates"
@@ -184,5 +211,9 @@ echo "run-check: bash $SCRIPT_DIR/run-check.sh"
 echo "scan-secrets: bash $SCRIPT_DIR/scan-secrets.sh"
 echo "browser-check: bash $SCRIPT_DIR/browser-check.sh"
 echo "codex-review: bash $SCRIPT_DIR/codex-review.sh"
+echo "coverage-check: bash $SCRIPT_DIR/coverage-check.sh"
+echo "pr-handoff: bash $SCRIPT_DIR/pr-handoff.sh (orchestrator only: PR setup and the publication stage)"
+echo "benchmark: bash $SCRIPT_DIR/benchmark.sh (orchestrator only)"
+echo "feedback: bash $SCRIPT_DIR/feedback.sh (orchestrator only, when the developer gives feedback)"
 echo "ticket-env: bash $SCRIPT_DIR/ticket-env.sh"
 exit 0

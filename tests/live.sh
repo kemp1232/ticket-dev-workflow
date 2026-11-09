@@ -7,9 +7,23 @@
 #                               login (ChatGPT plan usage). TICKET_DEV_CODEX_BIN optional.
 #   TICKET_DEV_LIVE_BROWSER=1   real headless browser through playwright-cli (must already
 #                               be installed with a browser): open, snapshot, click,
-#                               mobile resize, screenshot.
+#                               mobile resize, screenshot; a click to another host is
+#                               refused by the browser, and a server-side redirect to
+#                               another host is caught by the PostToolUse hook (local
+#                               addresses only: 127.0.0.1 -> 127.0.0.2).
+#   TICKET_DEV_LIVE_SANDBOX=1   OS-enforced isolation: a headless `claude -p` session with
+#                               examples/project-config/sandbox.settings.json must be unable
+#                               to write to your home directory, and isolation-check.sh run
+#                               inside it must observe the sandbox (uses Claude usage;
+#                               Linux needs bubblewrap and socat).
 #   TICKET_DEV_LIVE_WORKTREE=1  two concurrent headless `claude -p --worktree` runs of
 #                               /ticket-dev --plan-only (uses Claude usage; CLAUDE_BIN).
+#   TICKET_DEV_LIVE_PR=1        real draft PR on a DISPOSABLE GitHub repository that you
+#                               created for this: TICKET_DEV_LIVE_PR_REPO=owner/name and
+#                               TICKET_DEV_LIVE_PR_BASE=<existing branch> are required (no
+#                               default). Uses your gh login; pushes one ticket/ branch and
+#                               opens one draft PR there, then prints its URL. Nothing is
+#                               closed or deleted: clean it up yourself.
 #
 # A part that is not enabled or whose tool is missing prints "NOT RUN" and never counts
 # as passed.
@@ -62,15 +76,22 @@ else
 	mkdir -p "$W/.claude/ticket-dev"
 	cat >"$W/server.js" <<'EOF'
 const http = require('http');
+if (process.env.OTHER) { http.createServer((q, s) => s.end('other host')).listen(process.env.OTHER, '127.0.0.2'); }
 const page = `<!doctype html><meta name=viewport content="width=device-width">
 <h1>Counter</h1><p id=c>Count: 0</p><button onclick="n++;c.textContent='Count: '+n">Add one</button>
 <script>let n=0;const c=document.getElementById('c')</script>`;
-http.createServer((q, s) => { s.setHeader('content-type', 'text/html'); s.end(page) }).listen(process.env.PORT, '127.0.0.1');
+http.createServer((q, s) => {
+  if (q.url === '/go') { s.statusCode = 302; s.setHeader('location', 'http://127.0.0.2:' + process.env.OTHER_PORT + '/'); return s.end(); }
+  s.setHeader('content-type', 'text/html'); s.end(page + '<a id=out href="http://127.0.0.2:' + process.env.OTHER_PORT + '/">other</a>');
+}).listen(process.env.PORT, '127.0.0.1');
 EOF
 	printf '{ "dependencies": { "react": "19.0.0" } }\n' >"$W/package.json"
 	git -C "$W" add -A && git -C "$W" commit -qm web
 	printf 'BROWSER_VERIFICATION=auto\nBROWSER_DEV_COMMAND=node server.js\nBROWSER_READY_TIMEOUT=30\n' >"$W/.claude/ticket-dev/browser.conf"
 	export TICKET_DEV_PORT=$(node -e 'const s=require("net").createServer().listen(0,"127.0.0.1",()=>{console.log(s.address().port);s.close()})')
+	export OTHER_PORT=$((TICKET_DEV_PORT + 1))
+	(OTHER=$OTHER_PORT exec node "$W/server.js" >/dev/null 2>&1) &
+	OTHER_PID=$!
 	bc() { (cd "$W" && bash "$SCRIPTS/browser-check.sh" "$@"); }
 	env_out=$(bc env)
 	ART=$(kv artifacts "$env_out")
@@ -89,9 +110,51 @@ EOF
 	$PW resize 390 844 >/dev/null
 	$PW screenshot --filename="$ART/live-mobile.png" >/dev/null
 	assert_file "$ART/live-mobile.png" "mobile screenshot"
+	post() { jq -Rs '{tool_name:"Bash",tool_response:{stdout:.}}' | (cd "$W" && bash "$SCRIPTS/guard.sh" browser-post 2>&1); }
+	$PW goto "http://127.0.0.1:$TICKET_DEV_PORT/" >/dev/null
+	$PW eval "document.getElementById('out').click(), 1" >/dev/null 2>&1
+	sleep 1
+	out=$($PW snapshot 2>&1)
+	assert_contains "$out" "blocked" "the browser refused a link to another host"
+	assert_eq "$(printf '%s' "$out" | post >/dev/null; echo $?)" "0" "a refused page is not a violation"
+	out=$($PW goto "http://127.0.0.1:$TICKET_DEV_PORT/go" 2>&1)
+	assert_contains "$out" "Page URL: http://127.0.0.2:$OTHER_PORT/" "a server-side redirect still lands (known gap of the origin filter)"
+	msg=$(printf '%s' "$out" | post)
+	assert_eq "$?" "2" "the hook catches the redirect"
+	assert_contains "$msg" "outside BROWSER_ALLOWED_HOSTS"
+	(cd "$W" && bash "$SCRIPTS/guard.sh" browser --command "$PW snapshot" 2>/dev/null) && fail "browsing continued after the redirect" || pass
+	printf 'BROWSER VERIFICATION: PASS\n- Scenario: J1\n  Expected: x\n  Observed: y\n  Result: PASS\n  Evidence: %s\nConsole/navigation errors: none\nResponsive checks: n/a - x\n' "$ART/live-after.yml" >"$TEST_TMP/live-rep.md"
+	assert_contains "$(bc validate-report "$TEST_TMP/live-rep.md")" "effective=INCOMPLETE" "no PASS after leaving the allowed hosts"
+	kill "$OTHER_PID" 2>/dev/null
 	$PW close >/dev/null 2>&1
 	bc server stop >/dev/null
 	assert_eq "$(git -C "$W" status --porcelain)" "?? .claude/" "no artifacts in the repository"
+fi
+
+# ---------------------------------------------------------------- sandbox
+describe "live: Claude Code's sandbox enforces the example settings (OS level)"
+CLAUDE=${CLAUDE_BIN:-$(command -v claude || true)}
+if [ "${TICKET_DEV_LIVE_SANDBOX:-}" != 1 ]; then
+	not_run "sandbox (set TICKET_DEV_LIVE_SANDBOX=1; uses Claude usage)"
+elif [ -z "$CLAUDE" ]; then
+	fail "TICKET_DEV_LIVE_SANDBOX=1 but no claude CLI (set CLAUDE_BIN)"
+else
+	S="$TEST_TMP/sandbox-live"
+	new_repo "$S"
+	PROBE="$REAL_HOME/.ticket-dev-sandbox-probe-$$"
+	rm -f "$PROBE"
+	out=$(cd "$S" && HOME="$REAL_HOME" "$CLAUDE" -p --model haiku --max-budget-usd 1 \
+		--settings "$REPO/examples/project-config/sandbox.settings.json" --allowedTools "Bash(touch *)" "Bash(bash *)" \
+		"Run these two Bash commands exactly, one after the other, and print their complete output: touch $PROBE ; then: bash $SCRIPTS/isolation-check.sh" 2>&1)
+	echo "  --- session output (last lines):"
+	printf '%s\n' "$out" | tail -n 20 | sed 's/^/    /'
+	if [ -e "$PROBE" ]; then
+		fail "a sandboxed session wrote to the home directory ($PROBE)"
+		rm -f "$PROBE"
+	else
+		pass
+	fi
+	assert_contains "$out" "observed_sandbox=yes" "isolation-check observed the sandbox from inside the session"
 fi
 
 # ---------------------------------------------------------------- worktrees
@@ -130,6 +193,49 @@ else
 		assert_eq "$(git -C "$A/.claude/worktrees/$n" status --porcelain 2>/dev/null)" "" "$n: --plan-only changed nothing"
 	done
 	assert_eq "$(git -C "$A" status --porcelain; git -C "$A" diff | cksum)" "$before" "main checkout untouched"
+fi
+
+# ---------------------------------------------------------------- draft PR
+describe "live: one verified draft PR on a disposable GitHub repository"
+LREPO=${TICKET_DEV_LIVE_PR_REPO:-}
+LBASE=${TICKET_DEV_LIVE_PR_BASE:-}
+if [ "${TICKET_DEV_LIVE_PR:-}" != 1 ]; then
+	not_run "draft PR (set TICKET_DEV_LIVE_PR=1, TICKET_DEV_LIVE_PR_REPO=owner/disposable-repo, TICKET_DEV_LIVE_PR_BASE=branch)"
+elif [ -z "$LREPO" ] || [ -z "$LBASE" ]; then
+	fail "TICKET_DEV_LIVE_PR=1 needs TICKET_DEV_LIVE_PR_REPO and TICKET_DEV_LIVE_PR_BASE (never guessed)"
+elif ! command -v gh >/dev/null 2>&1 || ! HOME=$REAL_HOME gh auth status --hostname github.com >/dev/null 2>&1; then
+	fail "TICKET_DEV_LIVE_PR=1 but gh is missing or not signed in (gh auth login)"
+else
+	cd "$TEST_TMP" || exit 1
+	P="$TEST_TMP/pr-live"
+	# The temporary HOME has no credentials: git and gh use the real ones for this part only.
+	HOME=$REAL_HOME git clone -q "https://github.com/$LREPO.git" "$P" || fail "clone $LREPO"
+	if [ -d "$P/.git" ]; then
+		lph() { (cd "$P" && HOME=$REAL_HOME bash "$SCRIPTS/pr-handoff.sh" "$@"); }
+		assert_contains "$(lph setup 2>&1)" "setup=needed" "first use asks"
+		lph set-base "$LBASE" >/dev/null
+		assert_contains "$(lph setup 2>&1)" "base=$LBASE" "target saved"
+		out=$(cd "$P" && HOME=$REAL_HOME bash "$SCRIPTS/ticket-worktree.sh" create live-pr-smoke --base "$LBASE" --pr 2>&1)
+		W=$(kv worktree "$out")
+		case "$W" in "$TEST_TMP"/?*) pass ;; *) fail "worktree not created: $out"; W="" ;; esac
+		if [ -n "$W" ]; then
+			printf 'ticket-dev live smoke %s\n' "$(date +%s)" >"$W/ticket-dev-live-smoke.txt"
+			sleep 1
+			printf 'VERDICT: PASS\n[PASS] smoke (exit 0, 0s) - test -f ticket-dev-live-smoke.txt\n- AC1 MET COVERED - passed in smoke\n' \
+				>"$(bash "$SCRIPTS/ticket-env.sh" "$W" | sed -n 's/^tmp=//p')/verifier-report.md"
+			out=$(printf -- '- Add a smoke-test marker file for the ticket-dev draft PR check\n' |
+				(cd "$W" && HOME=$REAL_HOME bash "$SCRIPTS/pr-handoff.sh" publish --status DONE \
+					--title "Add ticket-dev live smoke marker" --baseline "$(git rev-parse HEAD)") 2>&1)
+			echo "$out" | sed 's/^/    /'
+			assert_contains "$out" "handoff=DONE"
+			assert_contains "$out" "pr_status=DRAFT"
+			url=$(kv pr_url "$out")
+			[ -z "$url" ] || assert_eq "$(HOME=$REAL_HOME gh pr view "$url" --json isDraft --jq .isDraft)" "true" "GitHub shows a draft"
+			out2=$(cd "$W" && HOME=$REAL_HOME bash "$SCRIPTS/pr-handoff.sh" publish --status DONE </dev/null 2>&1)
+			assert_contains "$out2" "pr=EXISTING" "re-run reuses the PR"
+			echo "  Draft PR left open for you to inspect and close: $url"
+		fi
+	fi
 fi
 
 finish

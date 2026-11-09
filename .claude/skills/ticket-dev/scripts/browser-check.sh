@@ -11,6 +11,13 @@
 #                                                reject reports that claim more than they show
 #   browser-check.sh save-report [--required] < REPORT
 #                                                store the report in the artifact dir, then validate it
+#   browser-check.sh init [--mode auto|required] [--dry-run]
+#                                                create .claude/ticket-dev/browser.conf for this project
+#                                                (never overwrites an existing one)
+#   browser-check.sh nav-check < TOOL_OUTPUT     record pages the browser reached outside the allowed
+#                                                hosts (redirects); used by the verifier's PostToolUse hook
+#   browser-check.sh nav-violations              exit 1 if this ticket's browser left the allowed hosts
+#   browser-check.sh chrome-allowed              exit 0 if Claude in Chrome may be used (BROWSER_ALLOW_CHROME)
 # Common option: --project-dir DIR (default: git root or $PWD).
 #
 # Never installs anything and never browses: the ticket-dev-browser-verifier agent
@@ -28,9 +35,9 @@ SKILL_DIR=$(dirname "$SCRIPT_DIR")
 die() { echo "browser-check.sh: $*" >&2; exit 2; }
 
 CMD=${1:-}
-[ -n "$CMD" ] || { sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+[ -n "$CMD" ] || { sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 shift
-case "$CMD" in -h | --help) sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;; esac
+case "$CMD" in -h | --help) sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;; esac
 
 SUB=""
 ARG=""
@@ -40,9 +47,13 @@ REC=none
 OVERRIDE=""
 REQUIRED_FLAG=0
 PROJECT_DIR=""
+INIT_MODE=auto
+DRY=0
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--summary) SUMMARY=1 ;;
+	--mode) INIT_MODE=${2:-}; shift ;;
+	--dry-run) DRY=1 ;;
 	--baseline) BASE=${2:-}; shift ;;
 	--untracked-at-baseline) REC=${2:-none}; shift ;;
 	--override) OVERRIDE=${2:-}; shift ;;
@@ -67,6 +78,10 @@ BROWSER_DESKTOP_VIEWPORT=1280x800
 BROWSER_MOBILE_VIEWPORT=390x844
 BROWSER_FRONTEND_PATHS=''
 BROWSER_E2E_COMMAND=''
+BROWSER_ALLOW_CHROME=no
+BROWSER_BLOCK_OTHER_ORIGINS=yes
+FW_NEXT=""
+FW_ROUTES=""
 SOURCES=""
 WARNINGS=""
 warn() { WARNINGS="${WARNINGS:+$WARNINGS; }$1"; }
@@ -88,6 +103,8 @@ load_conf() { # KEY=value; leading/trailing blanks trimmed, inner spaces kept, n
 			if printf '%s' "$_val" | grep -Eq '^[0-9]+x[0-9]+$'; then eval "$_key=\$_val"; else warn "ignored invalid $_key=$_val in $1"; fi ;;
 		BROWSER_BASE_URL | BROWSER_ALLOWED_HOSTS | BROWSER_DEV_COMMAND | BROWSER_FRONTEND_PATHS | BROWSER_E2E_COMMAND)
 			eval "$_key=\$_val" ;;
+		BROWSER_ALLOW_CHROME | BROWSER_BLOCK_OTHER_ORIGINS)
+			case "$_val" in yes | no) eval "$_key=\$_val" ;; *) warn "ignored invalid $_key=$_val in $1 (yes or no)" ;; esac ;;
 		*) warn "ignored unknown key $_key in $1" ;;
 		esac
 	done <"$1"
@@ -105,6 +122,8 @@ ART="$TMPD/browser"
 subst() { printf '%s' "$1" | sed "s/{port}/$PORT/g"; }
 URL=$(subst "$BROWSER_BASE_URL")
 DEV_CMD=$(subst "$BROWSER_DEV_COMMAND")
+# Pages the browser reached outside the allowed hosts in this ticket (nav-check).
+NAVLOG="$ART/navigation-violations.log"
 
 # ------------------------------------------------------------------ url policy
 url_host() { # scheme://[user@]host[:port][/...] -> host (lowercase, no brackets)
@@ -125,6 +144,19 @@ url_allowed() { # URL -> 0 allowed; prints the reason when not
 	done
 	echo "host '$_h' is not in BROWSER_ALLOWED_HOSTS ($BROWSER_ALLOWED_HOSTS); production and external sites are not browsed"
 	return 1
+}
+
+# playwright-cli network.allowedOrigins entries for BROWSER_ALLOWED_HOSTS (any port, http and https).
+allowed_origins() {
+	_o=""
+	for _a in $(printf '%s' "$BROWSER_ALLOWED_HOSTS" | tr ',' ' ') '*.localhost'; do
+		case "$_a" in *:*) _a="[$(printf '%s' "$_a" | tr -d '[]')]" ;; esac # IPv6 literal
+		for _s in http https; do
+			case "$_a" in \[*) _e="\"$_s://$_a\"" ;; *) _e="\"$_s://$_a\", \"$_s://$_a:*\"" ;; esac
+			_o="${_o:+$_o, }$_e"
+		done
+	done
+	printf '%s' "$_o"
 }
 
 # ------------------------------------------------------------------ server helpers
@@ -178,9 +210,15 @@ is_frontend_path() {
 	esac
 	case "$_p" in
 	*.ts | *.js | *.mjs | *.cjs | *.mts)
+		# Server-only code inside frontend folders: API routes, server modules, migrations.
+		case "/$_p" in
+		*/api/* | */server/* | */migrations/* | */migration/* | *.server.* | */+server.* | */middleware/*) return 1 ;;
+		esac
+		case "$_p" in middleware.* | src/middleware.*) [ -n "$FW_NEXT" ] && return 0 ;; esac
 		case "/$_p" in
 		*/app/* | */pages/* | */components/* | */views/* | */layouts/* | */hooks/* | */client/* | */frontend/* | \
 			*/web/* | */ui/* | */styles/* | */store/* | */stores/* | */composables/*) return 0 ;;
+		*/routes/* | */router/*) [ -n "$FW_ROUTES" ] && return 0 ;;
 		esac
 		;;
 	esac
@@ -222,6 +260,13 @@ detect)
 	[ "$OVERRIDE" = off ] && { mode=off; src="--no-browser for this ticket"; }
 	changes=$(bash "$SCRIPT_DIR/ticket-env.sh" --changed-files --baseline "$BASE" --untracked-at-baseline "$REC" "$ROOT") ||
 		{ echo "decision=skip"; echo "reason=cannot list the ticket's changes (bad baseline?)"; exit 1; }
+	fw=$(web_frameworks)
+	# Framework-specific folders that are client routing only in these frameworks
+	# (an Express app's routes/ is server code).
+	case " $fw " in *" next "*) FW_NEXT=1 ;; esac
+	case " $fw " in *" @sveltejs/kit "* | *" vue "* | *" nuxt "* | *" solid-js "* | *" @remix-run/react "*) FW_ROUTES=1 ;; esac
+	# A new ticket's browser stage starts with a clean navigation record.
+	[ -f "$NAVLOG" ] && mv -f "$NAVLOG" "$NAVLOG.prev" 2>/dev/null
 	fe=""
 	n=0
 	total=0
@@ -240,7 +285,6 @@ detect)
 	done
 	IFS=$oldifs
 	[ "$n" -gt 8 ] && fe="$fe, ... $((n - 8)) more"
-	fw=$(web_frameworks)
 	echo "mode=$mode ($src)"
 	echo "web_project=$([ -n "$fw" ] && echo "yes ($fw)" || echo no)"
 	echo "changed_files=$total"
@@ -295,7 +339,13 @@ env)
 	if [ -n "$pcli" ] && command -v "$pcli" >/dev/null 2>&1; then
 		ver=$("$pcli" --version 2>/dev/null </dev/null | head -n 1)
 		conf="$ART/playwright-cli.json"
-		printf '{\n  "outputDir": "%s"\n}\n' "$ART" >"$conf"
+		# The browser itself refuses requests to other origins (navigation, fetch, assets).
+		# A server-side redirect is not caught by this; nav-check records those.
+		if [ "$BROWSER_BLOCK_OTHER_ORIGINS" = yes ]; then
+			printf '{\n  "outputDir": "%s",\n  "network": { "allowedOrigins": [%s] }\n}\n' "$ART" "$(allowed_origins)" >"$conf"
+		else
+			printf '{\n  "outputDir": "%s"\n}\n' "$ART" >"$conf"
+		fi
 		echo "exploratory=playwright-cli ${ver:-(version unknown)}"
 		# --config is an option of `open` only; it binds the session's outputDir, so later
 		# commands on the same -s= session write their default artifacts there too.
@@ -305,7 +355,12 @@ env)
 		echo "exploratory=unavailable"
 		echo "setup=exploratory: npm install -g @playwright/cli@latest (Node 18+), then playwright-cli install-browser chromium (developer runs these; the workflow never installs)"
 	fi
-	echo "chrome=optional: if this session was started with 'claude --chrome' and the Claude in Chrome extension is connected, mcp__claude-in-chrome__* tools can be used instead"
+	if [ "$BROWSER_ALLOW_CHROME" = yes ]; then
+		echo "chrome=allowed (BROWSER_ALLOW_CHROME=yes): with 'claude --chrome' and the extension connected, mcp__claude-in-chrome__* tools may be used; they share your real browser profile and its logins"
+	else
+		echo "chrome=disabled (BROWSER_ALLOW_CHROME=no; Claude in Chrome shares your real browser profile, so it needs an explicit opt-in)"
+	fi
+	echo "origin_filter=$([ "$BROWSER_BLOCK_OTHER_ORIGINS" = yes ] && echo "on: the browser refuses requests to hosts outside BROWSER_ALLOWED_HOSTS" || echo off)"
 
 	# Repeatable: Playwright Test (or a project-defined command).
 	if [ -n "$BROWSER_E2E_COMMAND" ]; then
@@ -381,6 +436,69 @@ server)
 	esac
 	;;
 
+chrome-allowed)
+	[ "$BROWSER_ALLOW_CHROME" = yes ] && { echo "allowed"; exit 0; }
+	echo "Claude in Chrome is disabled for this project (it uses your real browser profile and logins). Use playwright-cli, or set BROWSER_ALLOW_CHROME=yes in .claude/ticket-dev/browser.conf."
+	exit 1
+	;;
+
+nav-check)
+	# Input: a tool result (any text or JSON). playwright-cli prints "Page URL: <url>"
+	# after every command that changes the page, including after a redirect.
+	bad=""
+	for u in $(tr -d '\r' | sed -e 's/\\n/\
+/g' | sed -n 's/.*Page URL:[[:space:]]*\([^[:space:]"\\]*\).*/\1/p'); do
+		case "$u" in chrome-error:* | about:* | data:*) continue ;; esac
+		if ! url_allowed "$u" >/dev/null; then
+			mkdir -p "$ART" 2>/dev/null
+			(umask 077 && printf '%s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S')" "$u" >>"$NAVLOG")
+			bad="${bad:+$bad }$u"
+		fi
+	done
+	[ -z "$bad" ] && exit 0
+	echo "the browser reached a page outside BROWSER_ALLOWED_HOSTS: $bad (recorded in $NAVLOG). Stop browsing: close the session and report INCOMPLETE with this URL."
+	exit 1
+	;;
+
+nav-violations)
+	[ -s "$NAVLOG" ] || { echo "navigation: within allowed hosts"; exit 0; }
+	echo "navigation: left the allowed hosts: $(awk '{ print $2 }' "$NAVLOG" | sort -u | tr '\n' ' ')"
+	exit 1
+	;;
+
+init)
+	conf="$ROOT/.claude/ticket-dev/browser.conf"
+	case "$INIT_MODE" in auto | required) ;; *) die "--mode must be auto or required" ;; esac
+	fw=$(web_frameworks)
+	pm=npm
+	[ -f "$ROOT/pnpm-lock.yaml" ] && pm=pnpm
+	[ -f "$ROOT/yarn.lock" ] && pm=yarn
+	{ [ -f "$ROOT/bun.lock" ] || [ -f "$ROOT/bun.lockb" ]; } && pm=bun
+	dev=""
+	if [ -f "$ROOT/package.json" ] && grep -Eq '"dev"[[:space:]]*:' "$ROOT/package.json"; then
+		case "$pm" in npm) dev="npm run dev -- --port {port}" ;; *) dev="$pm run dev --port {port}" ;; esac
+	fi
+	content="# Browser verification for this project (see the ticket-dev README).
+# Generated by: browser-check.sh init. Edit freely; unset keys come from the installed browser.conf.
+BROWSER_VERIFICATION=$INIT_MODE
+# localhost (not 127.0.0.1): Vite and others may listen on ::1 only.
+BROWSER_BASE_URL=http://localhost:{port}
+# Starts this checkout's own dev server on {port}. Check that your dev script passes --port through.
+BROWSER_DEV_COMMAND=$dev"
+	echo "web_project=$([ -n "$fw" ] && echo "yes ($fw)" || echo "no (no web framework or index.html found)")"
+	[ -n "$dev" ] || echo "note=no \"dev\" script in package.json: set BROWSER_DEV_COMMAND yourself, or start the server yourself before each ticket"
+	if [ -e "$conf" ]; then
+		echo "exists=$conf (left unchanged). To enable automatic verification, make sure it contains:"
+		printf '%s\n' "$content" | grep -v '^#' | sed 's/^/  /'
+		exit 1
+	fi
+	if [ "$DRY" -eq 1 ]; then echo "dry_run=would create $conf with:"; printf '%s\n' "$content" | sed 's/^/  /'; exit 0; fi
+	mkdir -p "$(dirname "$conf")" && printf '%s\n' "$content" >"$conf" || die "cannot write $conf"
+	echo "created=$conf"
+	printf '%s\n' "$content" | grep -v '^#' | sed 's/^/  /'
+	echo "next=check BROWSER_DEV_COMMAND, then commit the file so the team shares it. Tools: browser-check.sh env"
+	;;
+
 url-allowed)
 	[ -n "$ARG" ] || die "url-allowed needs a URL"
 	if msg=$(url_allowed "$ARG"); then echo "allowed: $ARG"; exit 0; fi
@@ -445,6 +563,9 @@ validate-report)
 	# Secrets, cookies and tokens must not appear in the report.
 	leaks=$(bash "$SCRIPT_DIR/scan-secrets.sh" "$ARG" 2>/dev/null | grep '^FOUND' | grep -vE '^FOUND (email address|ip address) ' || true)
 	[ -z "$leaks" ] || problem "possible credentials in the report, redact them: $(printf '%s' "$leaks" | tr '\n' ' ')"
+	# A page outside the allowed hosts (for example after a server-side redirect) means
+	# the journeys did not stay on the app under test.
+	[ ! -s "$NAVLOG" ] || problem "the browser left the allowed hosts during this ticket: $(awk '{ print $2 }' "$NAVLOG" | sort -u | tr '\n' ' ')"
 
 	effective=$claimed
 	if [ "$nf" -gt 0 ]; then effective=FAIL
@@ -453,6 +574,8 @@ validate-report)
 	echo "claimed=${claimed:-none}"
 	echo "effective=$effective"
 	echo "journeys=$nj passed=$np failed=$nf not_run=$no"
+	bash "$SCRIPT_DIR/benchmark.sh" event browser "verdict=$effective" "claimed=${claimed:-none}" "journeys=$nj" "failed=$nf" \
+		"valid=$([ -z "$problems" ] && echo yes || echo no)" --dir "$ROOT" >/dev/null 2>&1 </dev/null
 	if [ -n "$problems" ]; then
 		echo "report: INVALID"
 		printf '%s' "$problems"
@@ -461,6 +584,6 @@ validate-report)
 	echo "report: valid"
 	;;
 
-*) die "unknown command '$CMD' (config, detect, env, server, url-allowed, validate-report, save-report)" ;;
+*) die "unknown command '$CMD' (config, detect, env, server, url-allowed, validate-report, save-report, init, nav-check, nav-violations, chrome-allowed)" ;;
 esac
 exit 0

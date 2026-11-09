@@ -48,6 +48,22 @@ for c in 'git push origin main' 'git commit -am x' 'git -C . stash' 'git reset -
 	deny implement "$c"
 done
 
+describe "PR publication stays with the orchestrator: no subagent commits, pushes, opens PRs or retargets"
+for m in implement verify browser explore; do
+	for c in 'bash /x/.claude/skills/ticket-dev/scripts/pr-handoff.sh publish --status DONE --title "Add x" --baseline abc' \
+		'bash pr-handoff.sh set-base main' 'git push -u origin ticket/add-x-a1b2c3' 'git commit -m "Add x"' 'git add src/a.ts' \
+		'gh pr create --draft --base main --head ticket/x' 'gh pr ready 1' 'gh pr merge 1' 'gh auth status' \
+		'git config ticket-dev.prBase main' 'git config --local ticket-dev.prBase main' 'git config --unset ticket-dev.prBase' \
+		'git -C . config set ticket-dev.prBase main' 'git config --add remote.origin.push refs/heads/x' 'git push --force origin main'; do
+		deny "$m" "$c"
+	done
+done
+for m in implement verify; do
+	for c in 'git config --get ticket-dev.prBase' 'git config --list' 'git config user.name' 'git config --get-regexp ticket-dev'; do
+		allow "$m" "$c"
+	done
+done
+
 describe "verify: running checks passes"
 for c in 'bash /x/run-check.sh test -- "npm test"' 'npm test 2>&1 | tail -20' 'go test -race ./pkg/...' \
 	'git diff --stat abc123' 'git status --porcelain --untracked-files=all' 'npx eslint src/a.ts' \
@@ -56,12 +72,17 @@ for c in 'bash /x/run-check.sh test -- "npm test"' 'npm test 2>&1 | tail -20' 'g
 	'mkdir /tmp/ticket-dev/app-123/tc && cd /tmp/ticket-dev/app-123/tc'; do
 	allow verify "$c"
 done
+allow verify "$(printf "bash /x/coverage-check.sh save <<'EOF'\nVERDICT: PASS\n- AC1 MET COVERED critical - rm -rf / noted; git push > x\nEOF")"
+deny verify "$(printf "bash /x/coverage-check.sh save <<'EOF'; git push\nx\nEOF")"
+for m in implement verify browser; do deny "$m" 'bash /x/benchmark.sh stop DONE'; deny "$m" 'bash /x/benchmark.sh event verify verdict=PASS'; done
+deny implement "$(printf "bash /x/coverage-check.sh save <<'EOF'\nVERDICT: PASS\nEOF")"
 
 describe "verify: fixing, formatting, snapshot updates and installs are blocked"
 for c in 'npx eslint --fix src' 'prettier --write .' 'npm test -- -u' 'npx vitest run -u' 'rm a.log' \
 	'sed -i s/a/b/ f' 'npm test > out.log' 'git stash' 'pnpm run format' 'cargo fmt' 'black .' \
 	'go test ./... -update' 'npm ci' 'bash /x/run-check.sh test -- "npm test -- -u"' \
 	'mkdir -p src/tmp' 'mkdir -p /tmp/elsewhere' 'mkdir -p /tmp/ticket-dev/../../home/x' \
+	'npm test > /tmp/../home/user/.bashrc' 'echo x > /tmp/repo/.git/config' 'echo x > /tmp/repo/.git/hooks/pre-commit' \
 	'mkdir -p /tmp/ticket-dev/k src/x' 'mkdir -p /tmp/ticket-dev/' 'mkdir -m 777 /tmp/ticket-dev/k'; do
 	deny verify "$c"
 done
@@ -139,9 +160,13 @@ new_repo "$proj"
 mkdir -p "$proj/.claude/skills/ticket-dev"
 cp -R "$SCRIPTS" "$proj/.claude/skills/ticket-dev/scripts"
 PUSH='{"tool_name":"Bash","tool_input":{"command":"git push"}}'
+post=$(hook_cmd ticket-dev-browser-verifier | sed -n 2p) # PostToolUse
+assert_contains "$post" 'bash "$g" browser-post' "browser verifier checks where each command left the browser"
+printf '%s' '{"tool_name":"Bash","tool_response":{"stdout":"- Page URL: https://evil.example/"}}' | (cd "$proj" && CLAUDE_PROJECT_DIR="$proj" sh -c "$post" 2>/dev/null)
+assert_eq "$?" "2" "the PostToolUse hook reports a page outside the allowed hosts"
 LS='{"tool_name":"Bash","tool_input":{"command":"ls src"}}'
 for a in ticket-dev-explorer ticket-dev-implementer ticket-dev-verifier ticket-dev-browser-verifier; do
-	cmd=$(hook_cmd "$a")
+	cmd=$(hook_cmd "$a" | head -n 1) # PreToolUse
 	printf '%s' "$PUSH" | CLAUDE_PROJECT_DIR="$proj" sh -c "$cmd" 2>/dev/null
 	assert_eq "$?" "2" "$a blocks git push via its hook"
 	printf '%s' "$LS" | CLAUDE_PROJECT_DIR="$proj" sh -c "$cmd" 2>/dev/null

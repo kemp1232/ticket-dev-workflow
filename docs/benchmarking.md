@@ -1,5 +1,54 @@
 # Benchmarking routing choices
 
+Two complementary tools:
+
+| | Automatic history (`benchmark.sh`) | Controlled A/B (this page) |
+|---|---|---|
+| What | Every real `/ticket-dev` run, recorded as it happens | The same tickets re-run under each configuration |
+| Effort | None; on by default | Manual: pick tickets, worktrees, repeat runs |
+| Answers | Where does the workflow struggle? (escalations, first-pass rate, fix rounds, interrupted runs, review findings) | Is configuration B better than A on *these* tickets? |
+| Cannot answer | Whether another model would do better: each route gets different tickets | How the workflow behaves on day-to-day work |
+
+Use the history to find a question, and this procedure to answer it. Never change `routing.conf` from the history alone.
+
+## Automatic history
+
+`/ticket-dev` records each run without any command from you. The README section [Benchmarking your runs](../README.md#benchmarking-your-runs) explains the lifecycle, storage and privacy rules. The commands:
+
+```bash
+B=~/.claude/skills/ticket-dev/scripts/benchmark.sh     # or .claude/skills/ticket-dev/scripts/benchmark.sh
+bash $B report                          # this repository: completion, first-pass, median time per route
+bash $B report --days 30 --runs         # a time window, plus one line per run
+bash $B report --all                    # every repository, in separate sections
+bash $B correction --run <run id> note=wrong-validation   # count a correction (feedback.sh add records it with a category)
+bash $B report --by-effort --runs       # with EFFORT_ROUTING=on: results per requested effort, requested>applied per run
+bash $B usage --from result.json --basis subscription     # usage of a headless run (see below)
+```
+
+How the report counts:
+- **Completed:** runs that ended `DONE`.
+- **Completion rate:** done runs divided by routed runs that are not in progress and not plan-only. Paused, blocked, partial, cancelled and interrupted runs are therefore never counted as completions.
+- **First-pass:** the first verification of a run passed (`coverage-check.sh` verdict).
+- **Median time:** active time of done runs only, with waiting at gates excluded.
+- **Attempts:** implementer invocations (PLAN phases excluded).
+- **Fix rounds:** implementer invocations that follow a verification, browser or review result.
+- **Sample sizes:** routes with fewer than 5 runs are marked as low confidence, and observations start at 10 completed tickets.
+
+Usage is recorded only from structured output (`claude -p --output-format json`). Interactive runs show `n/a`, never an estimate.
+
+## Comparing effort settings
+
+Effort routing (`EFFORT_ROUTING`, README: Adaptive effort) is off by default. Before turning it on, or changing a level, compare it on the same tickets with this procedure:
+
+1. Use the procedure below, with two configurations that differ in effort only: A = `EFFORT_ROUTING=off`; B = `EFFORT_ROUTING=on` with the levels to test. Models, `REVIEW_ROUTES` and verification levels stay identical, so verification requirements are equivalent.
+2. Pick tickets that route the same way in both (check `route=` and `model=`). Comparing a light ticket in A with a standard one in B says nothing.
+3. Run each pair at least twice, headless with `--output-format json`, and attach the usage: `benchmark.sh usage --from result.json --basis api|subscription`.
+4. Check that the level was applied: `benchmark.sh report --runs` shows `requested>applied` per run. A `?` (not observed) or a different level, because of a model fallback, a `maxEffortLevel` cap or `CLAUDE_CODE_EFFORT_LEVEL`, makes the pair invalid for this comparison.
+5. Compare per route: first-pass verification, fix rounds, corrections (`feedback.sh report`), then time and the usage you measured. `benchmark.sh report --by-effort` groups the history that way.
+6. Adopt B only if it is at least as correct, and only by editing `routing.conf` yourself. Nothing in the workflow changes effort because a report looks faster, and the token figures come only from Claude Code's own JSON, never from duration.
+
+## Controlled A/B
+
 Use this before changing `routing.conf` defaults or adopting a new model, so the decision rests on measurements from your own tickets rather than on assumptions. It is optional and manual.
 
 ## What to measure
@@ -9,7 +58,7 @@ Use this before changing `routing.conf` defaults or adopting a new model, so the
 | First-pass success | Verifier `VERDICT: PASS` and all acceptance criteria met without a human correction |
 | Time to completion | `duration_ms` from `--output-format json`, or wall-clock for interactive runs |
 | Usage | API key or cloud provider: `total_cost_usd` and per-model `modelUsage[*].costUSD` from `--output-format json` (a list-price estimate; the Console or cloud bill is authoritative). Subscription: the same JSON fields are list-price estimates, not billed amounts; `/usage` shows plan bars and the share attributed to skills and subagents. Record what you measured and label it. |
-| Retries | Implementer invocations minus one, plus verifier fix rounds (count `ticket-dev-implementer` Agent calls in the transcript) |
+| Retries | Implementer invocations minus one, plus verifier fix rounds: `benchmark.sh report --runs` lists attempts and fix rounds per run |
 | Human corrections | Follow-up prompts or manual edits needed before the change was acceptable |
 | Test outcomes | The verbatim `[PASS]`/`[FAIL]`/`[SKIP]` lines in the report, plus the full suite run afterwards |
 | Regression risk | Reviewer's judgment (0 none, 1 minor, 2 significant), and whether the broad suite passed |
@@ -34,9 +83,10 @@ Never fill in a number you did not measure. If a metric is unavailable, write `n
 
    ```bash
    jq '{cost: .total_cost_usd, ms: .duration_ms, turns: .num_turns, models: (.modelUsage | map_values(.costUSD))}' ../bench-T1-default.json
+   bash ~/.claude/skills/ticket-dev/scripts/benchmark.sh usage --from ../bench-T1-default.json --basis subscription
    ```
 
-   These fields were present in Claude Code v2.1.301; check them in your version.
+   The second command attaches the usage to the run that session recorded, so `benchmark.sh report --runs` shows it next to attempts, fix rounds and the outcome. Put that run id in the CSV's `run_id` column. These fields were present in Claude Code v2.1.301; check them in your version.
 5. **Score correctness.** Review each diff against the ticket, run the full test suite, and count corrections.
 6. **Repeat** each ticket-configuration pair at least twice. Model output varies, so a single run proves little.
 7. **Record** results in [benchmark-results.template.csv](benchmark-results.template.csv). Compare medians per level, not totals.

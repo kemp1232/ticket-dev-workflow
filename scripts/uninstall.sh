@@ -10,7 +10,8 @@
 #               to <file>.bak-<timestamp> rather than deleted)
 #
 # Only files listed in the install manifest are touched. Project settings in
-# .claude/ticket-dev/ are yours and are left in place. Bash 3.2 compatible.
+# .claude/ticket-dev/ and the benchmark history (~/.local/state/ticket-dev) are yours
+# and are left in place. Bash 3.2 compatible.
 
 set -u
 set -f
@@ -21,7 +22,7 @@ DRY=0
 FORCE=0
 
 usage() {
-	sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
+	sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
 	exit 2
 }
 
@@ -95,6 +96,16 @@ if [ "$DRY" -eq 0 ]; then
 fi
 
 [ -d "$TARGET/ticket-dev" ] && echo "Left in place: $TARGET/ticket-dev (your project settings)."
+# Benchmark history is shared by every install and is yours: never removed here.
+BENCH=${TICKET_DEV_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/ticket-dev}
+[ -d "$BENCH" ] && echo "Left in place: $BENCH (benchmark history). Delete it yourself if you no longer want it: rm -rf '$BENCH'"
+# Draft-PR settings live in each repository's local git config, and ticket/ branches and
+# PRs on GitHub are your work: never removed here.
+if [ "$SCOPE" = project ] && b=$(git -C "$PROJECT" config --get ticket-dev.prBase 2>/dev/null); then
+	echo "Left in place: PR target '$b' in $PROJECT/.git/config. Remove it with: git -C '$PROJECT' config --unset ticket-dev.prBase; git -C '$PROJECT' config --unset ticket-dev.prRepo"
+else
+	echo "Left in place: any saved draft-PR target (git config ticket-dev.prBase in each repository) and your ticket/ branches and pull requests."
+fi
 echo "Done. Open Claude Code sessions drop the skill automatically; restart if /ticket-dev still appears."
 [ "$kept" -eq 0 ] || exit 1
 exit 0

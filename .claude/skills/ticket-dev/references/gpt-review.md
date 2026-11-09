@@ -14,7 +14,7 @@ Do not offer it because a ticket is HIGH, large, or unfamiliar, or for anything 
 
 ## Build the package
 
-Write it to `${TMPDIR:-/tmp}/ticket-dev/<repo-name>-<short-ticket-slug>-gpt-review.md` (outside the repository) with this structure, at most about 150 lines:
+Write it to `<tmp>/<short-ticket-slug>-gpt-review.md`, where `<tmp>` is preflight's ticket temp dir (inside the checkout's git dir, outside the working tree), with this structure, at most about 150 lines:
 
 ```
 # Review request: <ticket title>

@@ -4,14 +4,20 @@
 #   explore    Bash limited to a read-only allowlist; no file edits
 #   verify     may run checks; blocks edits, fixers, snapshot updates, installs,
 #              git changes, deploys and database access
-#   implement  may edit; blocks pushes/commits, discarding changes, history rewrites,
+#   implement  may edit; blocks pushes/commits, PR publication (pr-handoff.sh), git
+#              config writes, discarding changes, history rewrites,
 #              installs, migrations, database clients, deploys/publishing, and
 #              credential files
 #   browser    verify rules, plus: every URL (in commands and MCP browser tools) must
 #              pass browser.conf's host allowlist, playwright-cli must use a named
 #              session opened with the ticket's --config (artifacts outside the repo)
 #              and never attach to a real browser or profile, dev servers start only through
-#              browser-check.sh, and browser/skill installs are blocked
+#              browser-check.sh, and browser/skill installs are blocked. Claude in Chrome
+#              tools need BROWSER_ALLOW_CHROME=yes, and once the browser has reached a
+#              page outside the allowed hosts, only closing the session and reporting remain
+#   browser-post  PostToolUse hook of the browser verifier: records pages reached outside
+#              the allowed hosts (a server-side redirect is only visible after the fact)
+#              and tells the agent to stop
 # All modes refuse to read or write secret files (.env, keys, credentials), and
 # refuse to start Claude Code or Codex sessions or manage worktrees.
 #
@@ -27,14 +33,22 @@ set -f
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 MODE=${1:-}
-case "$MODE" in explore | verify | implement | browser) ;; *)
-	echo "usage: guard.sh explore|verify|implement|browser [--command CMD | --edit PATH | --read PATH | --url URL]" >&2
+case "$MODE" in explore | verify | implement | browser | browser-post) ;; *)
+	echo "usage: guard.sh explore|verify|implement|browser|browser-post [--command CMD | --edit PATH | --read PATH | --url URL]" >&2
 	exit 2
 	;;
 esac
 shift
 
+if [ "$MODE" = browser-post ]; then
+	# The tool already ran; exit 2 returns the reason to the agent.
+	why=$(bash "$SCRIPT_DIR/browser-check.sh" nav-check 2>&1) && exit 0
+	echo "ticket-dev guard (browser): $why" >&2
+	exit 2
+fi
+
 TOOL=""
+INPUT=""
 CMD=""
 FPATH=""
 URL=""
@@ -90,6 +104,29 @@ is_secret_path() {
 	return 1
 }
 
+# ------------------------------------------------------------------ applied effort
+# Claude Code passes the effort level the subagent actually runs at (after fallbacks
+# and caps) as `effort.level` in the hook input. Record it once per run and agent on
+# the ticket's benchmark run, so requested and applied effort can be compared. Never
+# affects the decision below.
+record_effort() {
+	[ -n "$INPUT" ] || return 0
+	if command -v jq >/dev/null 2>&1 && [ -z "${TICKET_DEV_GUARD_NO_JQ:-}" ]; then
+		_lvl=$(printf '%s' "$INPUT" | jq -r '.effort.level // empty' 2>/dev/null)
+	else
+		_lvl=$(printf '%s' "$INPUT" | tr '\n' ' ' | sed -n 's/.*"effort"[[:space:]]*:[[:space:]]*{[^}]*"level"[[:space:]]*:[[:space:]]*"\([a-z]*\)".*/\1/p')
+	fi
+	case "$_lvl" in low | medium | high | xhigh | max) ;; *) return 0 ;; esac
+	_t=$(bash "$SCRIPT_DIR/ticket-env.sh" 2>/dev/null | sed -n 's/^tmp=//p')
+	[ -n "$_t" ] && [ -f "$_t/benchmark-run" ] || return 0
+	_key="$(head -n 1 "$_t/benchmark-run") $_lvl"
+	[ "$(cat "$_t/effort-$MODE" 2>/dev/null)" != "$_key" ] || return 0
+	printf '%s\n' "$_key" >"$_t/effort-$MODE" 2>/dev/null
+	bash "$SCRIPT_DIR/benchmark.sh" event effort "agent=$MODE" "level=$_lvl" >/dev/null 2>&1 </dev/null
+	return 0
+}
+record_effort
+
 # ------------------------------------------------------------------ non-Bash tools
 
 case "$TOOL" in
@@ -104,20 +141,29 @@ Edit | Write | MultiEdit | NotebookEdit)
 	exit 0
 	;;
 *)
-	# MCP browser tools (e.g. Claude in Chrome): only approved hosts may be opened.
-	if [ "$MODE" = browser ] && [ -n "$URL" ]; then
-		why=$(bash "$SCRIPT_DIR/browser-check.sh" url-allowed "$URL" 2>&1) || block "$why"
+	if [ "$MODE" = browser ]; then
+		# Claude in Chrome shares the developer's real browser profile: explicit opt-in only.
+		case "$TOOL" in mcp__claude-in-chrome__*)
+			why=$(bash "$SCRIPT_DIR/browser-check.sh" chrome-allowed 2>&1) || block "$why"
+			bash "$SCRIPT_DIR/browser-check.sh" nav-violations >/dev/null 2>&1 ||
+				block "the browser already left the allowed hosts in this ticket; stop and report INCOMPLETE"
+			;;
+		esac
+		# MCP browser tools: only approved hosts may be opened.
+		if [ -n "$URL" ]; then
+			why=$(bash "$SCRIPT_DIR/browser-check.sh" url-allowed "$URL" 2>&1) || block "$why"
+		fi
 	fi
 	exit 0
 	;;
 esac
 [ -n "$CMD" ] || exit 0
 
-# The browser verifier hands its report to `browser-check.sh save-report <<'EOF'`.
-# The heredoc body is data written to the ticket's artifact dir, not commands, so
-# only that exact first line is checked.
+# The browser verifier hands its report to `browser-check.sh save-report <<'EOF'`, and
+# the verifier to `coverage-check.sh save <<'EOF'`. The heredoc body is data written to
+# the ticket's temp dir, not commands, so only that exact first line is checked.
 _first=$(printf '%s\n' "$CMD" | head -n 1)
-if printf '%s' "$_first" | grep -Eq "^ *bash +[^ ;|&<>]*browser-check\.sh save-report( --required)? *<< *-?['\"]?[A-Za-z_]+['\"]? *$"; then
+if printf '%s' "$_first" | grep -Eq "^ *bash +[^ ;|&<>]*(browser-check\.sh save-report( --required)?|coverage-check\.sh save) *<< *-?['\"]?[A-Za-z_]+['\"]? *$"; then
 	CMD=$_first
 fi
 
@@ -140,7 +186,11 @@ redirect_targets() {
 }
 
 is_temp_target() {
-	case "$1" in /dev/null | /dev/stdout | /dev/stderr | /tmp/* | /var/folders/*) return 0 ;; esac
+	case "$1" in /dev/null | /dev/stdout | /dev/stderr) return 0 ;; *..*) return 1 ;; esac
+	# The ticket's own scratch dir inside a git dir (ticket-env.sh); never git's own
+	# files, even in a repository that itself lives under /tmp.
+	case "$1" in */.git/ticket-dev/?* | */.git/worktrees/*/ticket-dev/?*) return 0 ;; */.git | */.git/*) return 1 ;; esac
+	case "$1" in /tmp/* | /var/folders/*) return 0 ;; esac
 	if [ -n "${TMPDIR:-}" ]; then
 		case "$1" in "${TMPDIR%/}"/*) return 0 ;; esac
 	fi
@@ -381,9 +431,15 @@ iv@@@P@chmod( [^ ]+)* -R( |$)@@recursive permission changes need developer appro
 iv@@@P@(kill|pkill|killall|shutdown|reboot|halt|fdisk|diskutil|launchctl|systemctl|crontab)( |$)@@system and process control is never automatic
 iv@@@P@(claude|codex)( |$)@@starting Claude Code or Codex sessions is reserved for the developer and the orchestrator
 iv@@@P@(bash )?[^ ]*(codex-review|ticket-worktree)\.sh( |$)@@cross-model review and worktree management are reserved for the orchestrator and the developer
+iv@@@P@(bash )?[^ ]*pr-handoff\.sh( |$)@@committing, pushing and opening pull requests happen only in the publication stage of the orchestrator, after verification
+iv@@@P@@G@ config( [^ ]+)* (--add|--unset|--unset-all|--replace-all|--rename-section|--remove-section|--edit|-e|set|unset)( |$)@@git configuration (including the PR target branch) is reserved for the developer
+iv@@@P@@G@ config( --(local|global|system|worktree|bool|int|path|file [^ ]+|type[= ][^ ]+))* [A-Za-z][A-Za-z0-9-]*\.[A-Za-z0-9.-]+ [^ ]+( |$)@@git configuration (including the PR target branch) is reserved for the developer
+iv@@@P@(bash )?[^ ]*(benchmark|feedback)\.sh( |$)@@benchmark and feedback records are written by the workflow scripts, the orchestrator and the developer, not by subagents
+i@@@P@(bash )?[^ ]*coverage-check\.sh( |$)@@only the verifier saves its own report
 iv@@@P@(playwright|playwright-cli)( [^ ]+)* install[^ ]*( |$)@@installing browsers or agent skills needs developer approval
 b@@@P@((npm|pnpm|bun) run|yarn|pnpm|npm) (dev|start|serve|preview)( |$)@@start the dev server with browser-check.sh server start (port, logs and cleanup per ticket)
 b@@@P@(next|vite|nuxt|astro|ng) (dev|start|serve|preview)( |$)@@start the dev server with browser-check.sh server start (port, logs and cleanup per ticket)
+b@@@P@(bash )?[^ ]*browser-check\.sh (detect|init|nav-check)( |$)@@detection, project setup and the navigation record belong to the orchestrator and the hook
 iv@@@P@mkfs[^ ]*( |$)@@system and process control is never automatic
 '
 
@@ -428,6 +484,12 @@ browser_segment() {
 		done
 	fi
 	if printf '%s' "$_bs" | grep -Eq -- "$P[^ ]*playwright-cli( |$)"; then
+		# After the browser reached a host outside the allowlist, only closing remains.
+		case "$_bs" in *" close "* | *" --version "*) ;; *)
+			why=$(bash "$SCRIPT_DIR/browser-check.sh" nav-violations 2>&1) ||
+				block "$why. Run the session's close command, then save a report with status INCOMPLETE that names this URL"
+			;;
+		esac
 		case "$_bs" in *" -s="* | *" --session="*) ;; *)
 			block "use the ticket's named session: exploratory_cmd from browser-check.sh env (playwright-cli -s=...)" ;;
 		esac

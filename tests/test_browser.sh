@@ -323,4 +323,133 @@ assert_eq "$?" "0" "honest INCOMPLETE is valid"
 out=$(vr "everything looks great")
 assert_eq "$?" "1" "no status line"
 
+describe "detection: server code inside frontend folders and framework-specific routes"
+setconf BROWSER_VERIFICATION=auto
+for f in app/api/orders/route.ts pages/api/login.ts app/products/data.server.ts src/server/session.ts db/migrations/001_users.sql supabase/migrations/2.sql; do
+	mkdir -p "$P/$(dirname "$f")" && printf 'x\n' >>"$P/$f"
+	assert_eq "$(kv decision "$(det)")" "skip" "$f is server-only"
+	reset_changes
+done
+printf 'export function middleware() {}\n' >"$P/middleware.ts"
+assert_eq "$(kv decision "$(det)")" "run" "Next.js middleware changes what the browser gets"
+reset_changes
+mkdir -p "$P/src/routes" && printf 'x\n' >"$P/src/routes/+page.ts"
+assert_eq "$(kv decision "$(det)")" "skip" "routes/ is not client routing in a Next.js project"
+reset_changes
+SK="$TEST_TMP/kit"
+new_repo "$SK"
+printf '{ "devDependencies": { "@sveltejs/kit": "2.0.0", "svelte": "5.0.0", "vite": "6.0.0" } }\n' >"$SK/package.json"
+mkdir -p "$SK/src/routes/cart" "$SK/src/lib/server"
+git -C "$SK" add -A && git -C "$SK" commit -qm kit
+kpre=$(cd "$SK" && bash "$SCRIPTS/preflight.sh")
+kb=$(printf '%s\n' "$kpre" | sed -n 's/^baseline: \([0-9a-f]\{40\}\).*/\1/p')
+mkdir -p "$SK/.claude/ticket-dev" && printf 'BROWSER_VERIFICATION=auto\n' >"$SK/.claude/ticket-dev/browser.conf"
+printf 'export const load = () => ({})\n' >"$SK/src/routes/cart/+page.ts"
+kdet() { (cd "$SK" && bash "$BC" detect --baseline "$kb"); }
+assert_eq "$(kv decision "$(kdet)")" "run" "SvelteKit route load function"
+assert_contains "$(kv web_project "$(kdet)")" "@sveltejs/kit" "SvelteKit detected"
+rm -f "$SK/src/routes/cart/+page.ts"
+printf 'x\n' >"$SK/src/routes/cart/+server.ts"
+assert_eq "$(kv decision "$(kdet)")" "skip" "SvelteKit endpoint (+server.ts)"
+EX="$TEST_TMP/express"
+new_repo "$EX"
+printf '{ "dependencies": { "express": "4.0.0" } }\n' >"$EX/package.json"
+git -C "$EX" add -A && git -C "$EX" commit -qm ex
+eb=$(cd "$EX" && bash "$SCRIPTS/preflight.sh" | sed -n 's/^baseline: \([0-9a-f]\{40\}\).*/\1/p')
+mkdir -p "$EX/.claude/ticket-dev" "$EX/routes" && printf 'BROWSER_VERIFICATION=auto\n' >"$EX/.claude/ticket-dev/browser.conf"
+printf 'x\n' >"$EX/routes/users.js"
+out=$(cd "$EX" && bash "$BC" detect --baseline "$eb")
+assert_eq "$(kv decision "$out")" "skip" "Express routes are backend"
+assert_eq "$(kv web_project "$out")" "no" "an API server is not a web project"
+
+describe "init: per-project setup that never overwrites"
+I="$TEST_TMP/initapp"
+new_repo "$I"
+printf '{ "scripts": { "dev": "next dev" }, "dependencies": { "next": "15.0.0", "react-dom": "19.0.0" } }\n' >"$I/package.json"
+: >"$I/pnpm-lock.yaml"
+out=$(cd "$I" && bash "$BC" init --dry-run)
+assert_contains "$out" "dry_run=would create"
+assert_no_file "$I/.claude/ticket-dev/browser.conf" "dry run"
+out=$(cd "$I" && bash "$BC" init)
+assert_eq "$?" "0" "created"
+assert_contains "$(cat "$I/.claude/ticket-dev/browser.conf")" "BROWSER_VERIFICATION=auto"
+assert_contains "$(cat "$I/.claude/ticket-dev/browser.conf")" "BROWSER_DEV_COMMAND=pnpm run dev --port {port}" "package manager from the lockfile"
+assert_contains "$(cd "$I" && bash "$BC" config)" "BROWSER_VERIFICATION=auto" "the project file is used"
+printf 'BROWSER_VERIFICATION=off\n# mine\n' >"$I/.claude/ticket-dev/browser.conf"
+out=$(cd "$I" && bash "$BC" init)
+assert_eq "$?" "1" "existing file"
+assert_contains "$out" "left unchanged"
+assert_eq "$(cat "$I/.claude/ticket-dev/browser.conf")" "$(printf 'BROWSER_VERIFICATION=off\n# mine')" "never overwritten"
+(cd "$I" && bash "$BC" init --mode sometimes >/dev/null 2>&1)
+assert_eq "$?" "2" "invalid mode"
+N="$TEST_TMP/nodev"
+new_repo "$N"
+printf '{ "dependencies": { "vite": "6.0.0" } }\n' >"$N/package.json"
+assert_contains "$(cd "$N" && bash "$BC" init --dry-run)" "no \"dev\" script" "no dev script: says so"
+
+describe "the browser refuses other origins; Claude in Chrome needs an explicit opt-in"
+setconf BROWSER_VERIFICATION=auto
+out=$(TICKET_DEV_PLAYWRIGHT_CLI="$STUB" bc env)
+assert_contains "$out" "origin_filter=on"
+assert_contains "$out" "chrome=disabled"
+cfg=$(cat "$(kv artifacts "$out")/playwright-cli.json")
+assert_contains "$cfg" '"allowedOrigins": ['
+assert_contains "$cfg" '"http://127.0.0.1:*"'
+assert_contains "$cfg" '"http://*.localhost:*"'
+assert_not_contains "$cfg" "example.com"
+setconf BROWSER_VERIFICATION=auto BROWSER_BLOCK_OTHER_ORIGINS=no BROWSER_ALLOW_CHROME=yes
+out=$(TICKET_DEV_PLAYWRIGHT_CLI="$STUB" bc env)
+assert_not_contains "$(cat "$(kv artifacts "$out")/playwright-cli.json")" "allowedOrigins" "filter off on request"
+assert_contains "$out" "chrome=allowed"
+GD="$SCRIPTS/guard.sh"
+J='{"tool_name":"mcp__claude-in-chrome__navigate","tool_input":{"url":"http://localhost:3000/"}}'
+(cd "$P" && printf '%s' "$J" | bash "$GD" browser) && pass || fail "Chrome allowed with BROWSER_ALLOW_CHROME=yes"
+setconf BROWSER_VERIFICATION=auto
+(cd "$P" && printf '%s' "$J" | bash "$GD" browser 2>/dev/null) && fail "Chrome used without opt-in" || pass
+J2='{"tool_name":"mcp__claude-in-chrome__read_page","tool_input":{}}'
+(cd "$P" && printf '%s' "$J2" | bash "$GD" browser 2>/dev/null) && fail "Chrome tool without URL used without opt-in" || pass
+assert_contains "$(cat "$SKILL/browser.conf")" "BROWSER_ALLOW_CHROME=no" "shipped default"
+
+describe "redirects: a page outside the allowed hosts stops the stage and blocks PASS"
+setconf BROWSER_VERIFICATION=auto
+out=$(det)
+ART=$(kv artifacts "$(TICKET_DEV_PLAYWRIGHT_CLI="$STUB" bc env)")
+post() { (cd "$P" && printf '%s' "$1" | bash "$GD" browser-post 2>&1); }
+out=$(post '{"tool_name":"Bash","tool_response":{"stdout":"### Page\n- Page URL: http://127.0.0.1:3100/cart\n- Page Title: Cart"}}')
+assert_eq "$?" "0" "allowed page"
+assert_no_file "$ART/navigation-violations.log"
+out=$(post '{"tool_name":"Bash","tool_response":{"stdout":"- Page URL: chrome-error://chromewebdata/\n"}}')
+assert_eq "$?" "0" "a page Chrome blocked is not a violation"
+out=$(post '{"tool_name":"Bash","tool_response":{"stdout":"### Ran Playwright code\n- Page URL: https://login.example.com/oauth?next=1\n"}}')
+assert_eq "$?" "2" "redirected to an external host"
+assert_contains "$out" "https://login.example.com/oauth?next=1"
+assert_contains "$out" "Stop browsing"
+assert_file "$ART/navigation-violations.log"
+deny_b() { (cd "$P" && bash "$GD" browser --command "$1" >/dev/null 2>&1) && fail "browser should block: $1" || pass; }
+allow_b() { (cd "$P" && bash "$GD" browser --command "$1" >/dev/null 2>&1) && pass || fail "browser should allow: $1"; }
+deny_b "playwright-cli -s=td-x snapshot"
+deny_b "playwright-cli -s=td-x goto http://127.0.0.1:3100/"
+allow_b "playwright-cli -s=td-x close"
+allow_b "bash /x/browser-check.sh server stop"
+deny_b "bash /x/browser-check.sh detect --baseline abc"
+deny_b "bash /x/browser-check.sh nav-check"
+assert_contains "$(bc nav-violations)" "login.example.com"
+printf 'BROWSER VERIFICATION: SKIP - nothing\n' >"$TEST_TMP/skip.md"
+out=$(bc validate-report "$TEST_TMP/skip.md")
+assert_contains "$out" "effective=INCOMPLETE" "any report after leaving the hosts is at most INCOMPLETE"
+assert_contains "$out" "left the allowed hosts"
+det >/dev/null
+assert_no_file "$ART/navigation-violations.log" "a new ticket's detect starts a clean record"
+assert_file "$ART/navigation-violations.log.prev" "the old record is kept for diagnosis"
+allow_b "playwright-cli -s=td-x snapshot"
+
+describe "worktrees never share a port, browser session or artifact dir"
+git -C "$P" worktree add -q "$TEST_TMP/web-wt" -b web-wt 2>/dev/null
+e1=$(TICKET_DEV_PLAYWRIGHT_CLI="$STUB" bc env)
+e2=$(cd "$TEST_TMP/web-wt" && TICKET_DEV_PLAYWRIGHT_CLI="$STUB" bash "$BC" env)
+[ "$(kv url "$e1")" != "$(kv url "$e2")" ] && pass || fail "same URL/port in two worktrees"
+[ "$(kv exploratory_cmd "$e1")" != "$(kv exploratory_cmd "$e2")" ] && pass || fail "same browser session in two worktrees"
+[ "$(kv artifacts "$e1")" != "$(kv artifacts "$e2")" ] && pass || fail "same artifact dir in two worktrees"
+assert_contains "$(cd "$TEST_TMP/web-wt" && bash "$BC" server stop)" "nothing started by this ticket" "a worktree never stops the other's server"
+
 finish

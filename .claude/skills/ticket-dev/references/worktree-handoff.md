@@ -1,6 +1,6 @@
 # Moving a ticket into its own worktree
 
-Follow this only when SKILL.md's **Checkout** rule sends you here (`--worktree`, `--base`, or the developer chose "New worktree"). Do it before triage, and before you edit anything in the current checkout. `<ticket-worktree>` and `<session>` are defined in SKILL.md.
+Follow this only when SKILL.md's **Checkout** rule sends you here (`--worktree`, `--base`, or the developer chose "New worktree") and no PR worktree is used. A draft-PR ticket creates its worktree per [pr-handoff.md](pr-handoff.md) and then continues here with steps 3 and 4. Do it before triage, and before you edit anything in the current checkout. `<ticket-worktree>` and `<session>` are defined in SKILL.md.
 
 ## 1. Choose the base branch
 
@@ -24,7 +24,7 @@ Pick a short name from the ticket id or summary: lowercase letters, digits and d
 
 `release` gives up this session's claim on the current checkout, if it holds one. Add `--set-default` only if the developer chose to save the branch as the default. `create` fetches `origin/<branch>`, then creates `.claude/worktrees/<name>` on a new branch `worktree-<name>` with no upstream. If the name is taken, it adds a suffix. It also copies the git-ignored files that `.worktreeinclude` lists.
 
-If `create` fails, show its message and stop. Never fall back to working in the busy checkout.
+If `create` fails, show its message and stop. Never fall back to working in the busy checkout. Under Claude Code's sandbox, `.claude/` is a write-protected path, so `create` fails with `Read-only file system` or `Operation not permitted`: never retry it unsandboxed. Tell the developer to run the same `create` command in their own terminal, then continue with step 3 using the `worktree=` path it prints.
 
 ## 3. Move this session into it
 
@@ -35,7 +35,7 @@ Call the `EnterWorktree` tool with `path` set to the `worktree=` value that `cre
 ## 4. Prepare and re-run preflight
 
 - If `setup_hint` is not `none`, run that command in the worktree. It is the repository's own lockfile-based install. Each `setup_hint_dir=<dir>: <command>` line is a subdirectory with its own lockfile (for example a separate `server/`) that the root install does not cover: run that command in `<worktree>/<dir>` too. If an install fails, say so and continue; verification will report the checks that cannot run.
-- Run `bash <scripts dir>/preflight.sh --session <session>`, using the `preflight:` path from the Scripts section. From now on, use its baseline, pre-existing changes, `tmp`, `port` and checks. The first preflight described the other checkout.
+- Run `bash <scripts dir>/preflight.sh --session <session> --run <run>`, using the `preflight:` path from the Scripts section (`--run` keeps the same benchmark run; leave it out if the first preflight printed no `run=`). From now on, use its baseline, pre-existing changes, `tmp`, `port` and checks. The first preflight described the other checkout.
 - If it lists `dev_server=` lines, a dev server (Expo, Metro, Vite, Next and so on) is serving the main checkout, so it will not show this ticket's change. Tell the developer now in one line, and repeat it in the report's `Dev server:` line.
 
 Then continue with step 2 (triage) of the workflow. In the report's `Worktree:` line, give the path, the branch and the base (for example `origin/staging @ 1a2b3c4`).
@@ -45,4 +45,4 @@ Then continue with step 2 (triage) of the workflow. In the report's `Worktree:` 
 - Reuse, reset, remove or clean an existing worktree.
 - Create a worktree after this ticket has already edited files in the current checkout.
 - Run `start`, `resume` or `clean`. Those are the developer's terminal commands.
-- Push the new branch or set an upstream for it.
+- Push the new branch or set an upstream for it. Only `pr-handoff.sh publish` pushes, and only a `ticket/` branch created with `--pr`.

@@ -9,6 +9,7 @@ The contract is the single statement of what will be built and how it will be ch
 - Anything not confirmed in the code is labeled `ASSUMPTION` with the reason it could not be confirmed.
 - Never invent paths, interfaces, schemas, functions, dependencies or conventions. If the explorer did not find something, it goes under Unresolved, not into the plan.
 - Acceptance criteria must be checkable: by a test, a command, or a specific line in the diff.
+- With `coverage_assessment=on` (route.sh), add the coverage assessment from [coverage-assessment.md](coverage-assessment.md). With `off`, leave it out; everything else stays the same.
 - New files are allowed only where the repository's structure shows where they belong (cite the sibling you are following).
 
 ## Compact form (route=light)
@@ -18,6 +19,7 @@ Contract
 - Objective: one sentence
 - Change: path:line - what changes
 - Acceptance: AC1 ...; AC2 ...
+- Coverage: AC1 existing path:line "test name" | none; add: case | none - reason; risk: case | none; verify: unit|...  (one line per AC; tag critical ones)
 - Verify: exact command(s)
 - Assumptions: ... | none
 ```
@@ -36,8 +38,14 @@ Acceptance criteria:
 
 Affected code:
 - path:line-range - what changes and why (pattern to follow: path:line)
+Coverage assessment:
+- AC1 <criterion> [critical]
+  Existing: covered | partial | none - path:line "exact test name"
+  Add: "case" in path (copy path:line) | none - reason
+  Risk cases: ... | none relevant
+  Verify: unit | integration | e2e | browser journey | manual | diff - reason when not automated
 Tests to add or update:
-- path - cases
+- path - cases (the Add lines above, grouped by file)
 
 Out of scope: ...
 Constraints: conventions, compatibility and performance limits that apply (with evidence: path:line, or .claude/skills/<name>/SKILL.md for rules taken from a project skill)

@@ -16,6 +16,9 @@ SKILL_DIR=$(dirname "$SCRIPT_DIR")
 HIGH_SIGNALS="auth security secrets migration data-loss payments irreversible infra"
 MEDIUM_SIGNALS="public-api external-integration concurrency pii performance"
 KNOWN_MODELS="haiku sonnet opus fable"
+EFFORT_LEVELS="low medium high xhigh max"
+# Per-invocation `effort` on the Agent tool (docs: sub-agents, "Choose an effort level").
+MIN_EFFORT_VERSION=2.1.292
 FAST_PATH_MAX_WORDS=50
 TAB=$(printf '\t')
 NL='
@@ -27,7 +30,7 @@ Usage:
   route.sh --triage (--ticket TEXT | --ticket-stdin)
   route.sh --files N --modules N --uncertainty none|low|high --tests good|partial|none|na
            [--signals a,b] [--dismiss "flag:reason"]... [--decisions N] [--new-pattern]
-           [--model ALIAS] [--gpt] [--codex-review | --no-codex-review]
+           [--model ALIAS] [--gpt] [--codex-review | --no-codex-review] [--fast-path]
            [--ticket TEXT | --ticket-stdin]
   route.sh --print-config
 
@@ -46,6 +49,7 @@ Inputs (full mode):
   --gpt              developer asked for a GPT review package
   --codex-review     developer asked for a Codex CLI cross-model review of this ticket
   --no-codex-review  developer declined the project's configured Codex review
+  --fast-path        exploration was skipped (recorded for benchmarks; routing ignores it)
 
 Signals:
   HIGH risk:   auth security secrets migration data-loss payments irreversible infra
@@ -114,6 +118,14 @@ LIGHT_MAX_FILES=2
 REVIEW_ROUTES=complex
 CODEX_REVIEW_ROUTES=none
 CODEX_REVIEW_SOURCE=default
+BENCHMARK_ENABLED=on
+COVERAGE_ASSESSMENT=on
+ISOLATION=standard
+EFFORT_ROUTING=off
+EFFORT_LIGHT=low
+EFFORT_STANDARD=medium
+EFFORT_COMPLEX=high
+FEEDBACK_HINTS=off
 CONFIG_SOURCES=""
 
 valid_routes() { # comma list of light standard complex none
@@ -161,6 +173,18 @@ load_conf() {
 			else
 				warn "ignored invalid CODEX_REVIEW_ROUTES=$_val in $1"
 			fi
+			;;
+		BENCHMARK_ENABLED | COVERAGE_ASSESSMENT)
+			case "$_val" in on | off) eval "$_key=\$_val" ;; *) warn "ignored invalid $_key=$_val in $1 (on or off)" ;; esac
+			;;
+		EFFORT_ROUTING | FEEDBACK_HINTS)
+			case "$_val" in on | off) eval "$_key=\$_val" ;; *) warn "ignored invalid $_key=$_val in $1 (on or off)" ;; esac
+			;;
+		EFFORT_LIGHT | EFFORT_STANDARD | EFFORT_COMPLEX)
+			if in_list "$_val" "$EFFORT_LEVELS"; then eval "$_key=\$_val"; else warn "ignored invalid $_key=$_val in $1 (low, medium, high, xhigh or max)"; fi
+			;;
+		ISOLATION)
+			case "$_val" in standard | strict) ISOLATION=$_val ;; *) warn "ignored invalid ISOLATION=$_val in $1 (standard or strict)" ;; esac
 			;;
 		*) warn "ignored unknown key $_key in $1" ;;
 		esac
@@ -230,6 +254,7 @@ NEW_PATTERN=0
 OVERRIDE=""
 GPT_REQUESTED=0
 CODEX_FLAG=""
+FAST_PATH=0
 PROJECT_DIR=""
 CONFIG_FILE="$SKILL_DIR/routing.conf"
 KEYWORDS_FILE="$SKILL_DIR/risk-keywords.txt"
@@ -254,6 +279,7 @@ while [ $# -gt 0 ]; do
 	--gpt) GPT_REQUESTED=1 ;;
 	--codex-review) CODEX_FLAG=yes ;;
 	--no-codex-review) CODEX_FLAG=no ;;
+	--fast-path) FAST_PATH=1 ;;
 	--project-dir) need $# "$1"; PROJECT_DIR=$2; shift ;;
 	--config) need $# "$1"; CONFIG_FILE=$2; shift ;;
 	--keywords) need $# "$1"; KEYWORDS_FILE=$2; shift ;;
@@ -269,6 +295,58 @@ fi
 load_conf "$CONFIG_FILE" base
 load_conf "$PROJECT_DIR/.claude/ticket-dev/routing.conf" project
 
+# Benchmark record of this decision (benchmark.sh finds the checkout's current run;
+# without one, or with benchmarking off, nothing is written). Never affects routing.
+bench() {
+	[ "$BENCHMARK_ENABLED" = on ] || return 0
+	bash "$SCRIPT_DIR/benchmark.sh" event "$@" --dir "$PROJECT_DIR" >/dev/null 2>&1 </dev/null || true
+}
+
+# ---------------------------------------------------------------- effort
+# Effort is a separate decision from the model: route.sh never changes a model to
+# match an effort level. Levels only ever go up from the route's configured level.
+effort_rank() { _r=1; for _l in $EFFORT_LEVELS; do [ "$_l" = "$1" ] && { echo "$_r"; return; }; _r=$((_r + 1)); done; echo 0; }
+effort_name() { set -- $1 $EFFORT_LEVELS; _i=$1; shift; while [ "$_i" -gt 1 ] && [ $# -gt 1 ]; do shift; _i=$((_i - 1)); done; echo "$1"; }
+effort_max() { if [ "$(effort_rank "$1")" -ge "$(effort_rank "$2")" ]; then echo "$1"; else echo "$2"; fi; }
+ver_ge() {
+	for _i in 1 2 3; do
+		_x=$(printf '%s' "$1" | cut -d. -f"$_i"); _y=$(printf '%s' "$2" | cut -d. -f"$_i")
+		[ "${_x:-0}" -gt "${_y:-0}" ] 2>/dev/null && return 0
+		[ "${_x:-0}" -lt "${_y:-0}" ] 2>/dev/null && return 1
+	done
+	return 0
+}
+EFFORT_ACTIVE=no
+EFFORT_NOTE=""
+effort_setup() {
+	[ "$EFFORT_ROUTING" = on ] || return 0
+	# A configuration that lowers effort on a harder route is clamped upwards.
+	_s=$(effort_max "$EFFORT_STANDARD" "$EFFORT_LIGHT")
+	[ "$_s" = "$EFFORT_STANDARD" ] || { warn "EFFORT_STANDARD=$EFFORT_STANDARD is below EFFORT_LIGHT; using $_s"; EFFORT_STANDARD=$_s; }
+	_c=$(effort_max "$EFFORT_COMPLEX" "$EFFORT_STANDARD")
+	[ "$_c" = "$EFFORT_COMPLEX" ] || { warn "EFFORT_COMPLEX=$EFFORT_COMPLEX is below EFFORT_STANDARD; using $_c"; EFFORT_COMPLEX=$_c; }
+	_v=${TICKET_DEV_CLAUDE_VERSION:-}
+	if [ -z "$_v" ] && [ -n "${CLAUDE_CODE_EXECPATH:-}" ] && [ -x "$CLAUDE_CODE_EXECPATH" ]; then
+		_v=$("$CLAUDE_CODE_EXECPATH" --version 2>/dev/null </dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)
+	fi
+	if [ -n "$_v" ] && ! ver_ge "$_v" "$MIN_EFFORT_VERSION"; then
+		EFFORT_NOTE="Claude Code $_v has no per-invocation effort (needs $MIN_EFFORT_VERSION); model defaults apply"
+		return 0
+	fi
+	EFFORT_ACTIVE=yes
+	[ -n "$_v" ] || EFFORT_NOTE="Claude Code version unknown; per-invocation effort needs $MIN_EFFORT_VERSION or later"
+	if [ -n "${CLAUDE_CODE_EFFORT_LEVEL:-}" ]; then
+		EFFORT_NOTE="${EFFORT_NOTE:+$EFFORT_NOTE; }CLAUDE_CODE_EFFORT_LEVEL=$CLAUDE_CODE_EFFORT_LEVEL overrides every requested level"
+	fi
+	for _fam in HAIKU SONNET OPUS; do
+		eval "_pin=\${ANTHROPIC_DEFAULT_${_fam}_MODEL:-}"
+		case "$_pin" in *haiku-4* | *haiku-3* | *sonnet-4-5* | *sonnet-4-0* | *opus-4-1* | *opus-4-0* | *-3-*)
+			EFFORT_NOTE="${EFFORT_NOTE:+$EFFORT_NOTE; }$_pin does not support effort; its requests run at the model's default" ;;
+		esac
+	done
+}
+eff() { if [ "$EFFORT_ACTIVE" = yes ]; then echo "$1"; else echo default; fi; }
+
 print_models() {
 	printf 'explorer_model=%s\n' "$MODEL_EXPLORER"
 	printf 'verifier_model=%s\n' "$MODEL_VERIFIER"
@@ -277,6 +355,8 @@ print_models() {
 
 # ---------------------------------------------------------------- config mode
 
+effort_setup
+
 if [ "$MODE" = config ]; then
 	printf 'config_sources=%s\n' "${CONFIG_SOURCES:-none (built-in defaults)}"
 	printf 'MODEL_LIGHT=%s\nMODEL_STANDARD=%s\nMODEL_COMPLEX=%s\n' "$MODEL_LIGHT" "$MODEL_STANDARD" "$MODEL_COMPLEX"
@@ -284,6 +364,9 @@ if [ "$MODE" = config ]; then
 	printf 'MODEL_BROWSER_VERIFIER=%s\n' "$MODEL_BROWSER_VERIFIER"
 	printf 'REVIEW_ROUTES=%s\n' "$REVIEW_ROUTES"
 	printf 'CODEX_REVIEW_ROUTES=%s (%s)\n' "$CODEX_REVIEW_ROUTES" "$CODEX_REVIEW_SOURCE"
+	printf 'BENCHMARK_ENABLED=%s\nCOVERAGE_ASSESSMENT=%s\nISOLATION=%s\n' "$BENCHMARK_ENABLED" "$COVERAGE_ASSESSMENT" "$ISOLATION"
+	printf 'EFFORT_ROUTING=%s (light %s, standard %s, complex %s)%s\nFEEDBACK_HINTS=%s\n' "$EFFORT_ROUTING" "$EFFORT_LIGHT" "$EFFORT_STANDARD" \
+		"$EFFORT_COMPLEX" "${EFFORT_NOTE:+; $EFFORT_NOTE}" "$FEEDBACK_HINTS"
 	printf 'warnings=%s\n' "$WARNINGS"
 	exit 0
 fi
@@ -309,7 +392,10 @@ if [ "$MODE" = triage ]; then
 	printf 'fast_path_allowed=%s\n' "$fast"
 	printf 'fast_path_reason=%s\n' "$why"
 	print_models
+	# Exploration of a short ticket without risk keywords is a narrow lookup.
+	if [ "$fast" = yes ]; then printf 'explorer_effort=%s\n' "$(eff "$EFFORT_LIGHT")"; else printf 'explorer_effort=%s\n' "$(eff "$EFFORT_STANDARD")"; fi
 	printf 'warnings=%s\n' "$WARNINGS"
+	bench triage "fast_path_allowed=$fast" "flags=$(printf '%s' "$DETECTED_LIST" | tr ' ' ',')" "words=$words"
 	exit 0
 fi
 
@@ -477,6 +563,26 @@ if [ "$CODEX" != no ]; then
 	REVIEW=no
 fi
 
+# ---------------------------------------------------------------- effort per agent
+case "$ROUTE" in light) EFFORT=$EFFORT_LIGHT ;; standard) EFFORT=$EFFORT_STANDARD ;; *) EFFORT=$EFFORT_COMPLEX ;; esac
+EFFORT_REASON="$ROUTE route"
+raise=""
+[ "$UNCERTAINTY" = high ] && raise="${raise:+$raise, }high uncertainty"
+[ "$NEW_PATTERN" -eq 1 ] && raise="${raise:+$raise, }no existing pattern"
+[ "$DECISIONS" -gt 0 ] && raise="${raise:+$raise, }open decisions"
+in_list concurrency "$EFFECTIVE" && raise="${raise:+$raise, }concurrency or transactions"
+if [ -n "$raise" ] && [ "$ROUTE" != complex ]; then
+	EFFORT=$(effort_name "$(( $(effort_rank "$EFFORT") + 1 ))")
+	EFFORT=$(effort_max "$EFFORT" "$EFFORT_STANDARD")
+	EFFORT_REASON="$EFFORT_REASON, raised for $raise"
+fi
+if [ "$RISK" = HIGH ]; then
+	EFFORT=$(effort_max "$EFFORT" "$EFFORT_COMPLEX")
+	EFFORT_REASON="$EFFORT_REASON; HIGH risk keeps at least the complex level"
+fi
+if [ "$VERIFICATION" = broad ]; then VERIFIER_EFFORT=$EFFORT_STANDARD; else VERIFIER_EFFORT=$EFFORT_LIGHT; fi
+if [ "$ROUTE" = complex ]; then BROWSER_EFFORT=$EFFORT_COMPLEX; else BROWSER_EFFORT=$EFFORT_STANDARD; fi
+
 # ---------------------------------------------------------------- output
 
 printf 'complexity=%s\n' "$COMPLEXITY"
@@ -499,3 +605,15 @@ printf 'flags_dismissed=%s\n' "$FLAGS_DISMISSED"
 printf 'flags_unaddressed=%s\n' "$(join_commas "$UNADDRESSED")"
 printf 'reasons=%s\n' "$reasons"
 printf 'warnings=%s\n' "$WARNINGS"
+printf 'coverage_assessment=%s\n' "$COVERAGE_ASSESSMENT"
+printf 'effort_routing=%s\n' "$EFFORT_ROUTING"
+printf 'effort=%s\n' "$(eff "$EFFORT")"
+if [ "$EFFORT_ACTIVE" = yes ]; then printf 'effort_reason=%s\n' "$EFFORT_REASON"; else printf 'effort_reason=%s\n' "${EFFORT_NOTE:-EFFORT_ROUTING=off: no level is requested, each model runs at its default}"; fi
+printf 'verifier_effort=%s\nbrowser_verifier_effort=%s\n' "$(eff "$VERIFIER_EFFORT")" "$(eff "$BROWSER_EFFORT")"
+# Requested is not applied: the guard hook records the level each subagent actually ran at.
+printf 'effective_effort=unknown (recorded per subagent by the guard hook; see benchmark.sh report --runs)\n'
+[ -z "$EFFORT_NOTE" ] || [ "$EFFORT_ACTIVE" = no ] || printf 'effort_note=%s\n' "$EFFORT_NOTE"
+explored=yes
+[ "$FAST_PATH" -eq 0 ] || explored=no
+bench route "route=$ROUTE" "model=$MODEL" "effort=$(eff "$EFFORT")" "model_source=$MODEL_SOURCE" "complexity=$COMPLEXITY" "risk=$RISK" \
+	"approval=$APPROVAL" "verification=$VERIFICATION" "explored=$explored" "signals=$(join_commas "$EFFECTIVE")" "reasons=$reasons"

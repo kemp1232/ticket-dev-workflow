@@ -18,6 +18,10 @@
 #   ticket-worktree.sh bases                  saved default and candidate base branches
 #   ticket-worktree.sh create NAME --base BRANCH [--set-default] [--dry-run]
 #                                             new worktree from origin/BRANCH (fetched first)
+#   ticket-worktree.sh create NAME --base BRANCH --pr [--dry-run]
+#                                             PR mode: branch ticket/NAME-<random> from a fresh
+#                                             fetch of origin/BRANCH only (never a stale or local
+#                                             copy), recorded for pr-handoff.sh publish
 #
 # NAME may also be given as --name NAME. start, resume and clean run from your terminal.
 #
@@ -34,9 +38,10 @@ set -u
 set -f
 
 CLAUDE=${TICKET_DEV_CLAUDE_BIN:-claude}
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 
 die() { echo "ticket-worktree: $*" >&2; exit 2; }
-usage() { sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-2}"; }
+usage() { sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-2}"; }
 
 CMD=${1:-}
 [ -n "$CMD" ] || usage
@@ -55,6 +60,7 @@ DISCARD_IGNORED=0
 SESSION=""
 FORCE=0
 SET_DEFAULT=0
+PR=0
 EXTRA=""
 NEXTRA=0
 while [ $# -gt 0 ]; do
@@ -63,6 +69,7 @@ while [ $# -gt 0 ]; do
 	--session) SESSION=$(printf '%s' "${2:-}" | tr -cd 'A-Za-z0-9._-'); shift ;;
 	--force) FORCE=1 ;;
 	--set-default) SET_DEFAULT=1 ;;
+	--pr) PR=1 ;;
 	--ticket) TICKET=${2:-}; shift ;;
 	--ticket-file) TICKET_FILE=${2:-}; shift ;;
 	--base) BASE=${2:-}; shift ;;
@@ -110,7 +117,7 @@ need_name() {
 	[ -n "$NAME" ] || die "$CMD needs a worktree name"
 	valid_name "$NAME" || die "invalid name '$NAME': use 1-64 of A-Z a-z 0-9 . _ - (no leading dot or dash, no '..')"
 	WT="$WT_DIR/$NAME"
-	BR="worktree-$NAME"
+	if [ "$PR" -eq 1 ]; then BR="ticket/$NAME"; else BR="worktree-$NAME"; fi
 }
 
 # Prints "path<TAB>branch<TAB>locked" for each registered worktree.
@@ -128,6 +135,9 @@ locked() { worktrees | awk -F '\t' -v p="$1" '$1 == p && $3 == "yes" { found = 1
 need_existing() {
 	need_name
 	[ -d "$WT" ] && registered "$WT" || die "no ticket worktree '$NAME' at $WT (see: ticket-worktree.sh list)"
+	# PR-mode worktrees use ticket/NAME, older ones worktree-NAME: use the real branch.
+	_b=$(worktrees | awk -F '\t' -v p="$WT" '$1 == p { print $2 }')
+	case "$_b" in '' | '(detached)') ;; *) BR=$_b ;; esac
 }
 
 quote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
@@ -468,6 +478,15 @@ bases)
 create)
 	[ -n "$BASE" ] || die "create needs --base BRANCH (see: ticket-worktree.sh bases)"
 	git check-ref-format --branch "$BASE" >/dev/null 2>&1 || die "invalid base branch '$BASE'"
+	if [ "$PR" -eq 1 ]; then
+		# Unique per ticket run: a random suffix, so two tickets with the same summary
+		# never share a branch. Resuming reuses the worktree and never comes back here.
+		case "$BASE" in ticket/*) die "--pr needs a target branch, not another ticket branch ('$BASE')" ;; esac
+		rnd=$(od -An -N3 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')
+		[ -n "$rnd" ] || rnd=$(printf '%06x' $(( ($$ * 7919 + $(date +%s)) % 16777216 )))
+		NAME=$(printf '%s' "$NAME" | cut -c1-50)-$rnd
+		[ "$SET_DEFAULT" -eq 0 ] || die "--set-default does not apply to --pr (the PR target is saved with pr-handoff.sh set-base)"
+	fi
 	need_name
 	g rev-parse --verify -q HEAD >/dev/null || die "the repository has no commits; a worktree needs a starting commit"
 	for d in "$MAIN/.claude" "$WT_DIR"; do
@@ -476,7 +495,7 @@ create)
 	# Never reuse someone else's directory or branch: take the first free suffix.
 	want=$NAME
 	i=2
-	while [ -e "$WT" ] || registered "$WT" || has_ref "refs/heads/$BR"; do
+	while [ -e "$WT" ] || registered "$WT" || has_ref "refs/heads/$BR" || has_ref "refs/remotes/origin/$BR"; do
 		[ "$i" -le 20 ] || die "no free worktree name for '$want'"
 		NAME="$want-$i"
 		i=$((i + 1))
@@ -484,12 +503,22 @@ create)
 	done
 
 	how="local branch"
-	if on_origin; then
+	if [ "$PR" -eq 1 ]; then
+		# The PR must start from what the remote has now, never a stale or local copy.
+		REMOTE_NAME=$(g config --get ticket-dev.prRemote 2>/dev/null || echo origin)
+		[ "$REMOTE_NAME" = origin ] || die "--pr supports the 'origin' remote only (ticket-dev.prRemote is '$REMOTE_NAME')"
+		on_origin || die "--pr needs an 'origin' remote"
+		(cd "$MAIN" && bash "$SCRIPT_DIR/pr-handoff.sh" identity >/dev/null 2>&1) ||
+			die "--pr: $(cd "$MAIN" && bash "$SCRIPT_DIR/pr-handoff.sh" identity 2>/dev/null | sed -n 's/^reason=//p')"
+		fetch_branch "$BASE" || die "could not fetch origin/$BASE (offline, no access, or the branch is gone); a PR worktree never starts from a stale copy"
+		has_ref "refs/remotes/origin/$BASE" || die "origin has no branch '$BASE'"
+		how="fetched just now"
+	elif on_origin; then
 		if fetch_branch "$BASE"; then how="fetched just now"; else how="cached copy; fetch failed or timed out, may be stale"; fi
 	fi
 	if has_ref "refs/remotes/origin/$BASE"; then
 		START="origin/$BASE"
-	elif has_ref "refs/heads/$BASE"; then
+	elif has_ref "refs/heads/$BASE" && [ "$PR" -eq 0 ]; then
 		START=$BASE
 		how="local branch (not on origin)"
 	else
@@ -527,6 +556,22 @@ EOF
 	echo "copied=$copied file(s) listed in .worktreeinclude"
 	echo "setup_hint=$(setup_hint "$WT")"
 	nested_setup "$WT" | while IFS="$(printf '\t')" read -r d c; do echo "setup_hint_dir=$d: $c"; done
+	if [ "$PR" -eq 1 ]; then
+		# Publication record for pr-handoff.sh, in this worktree's own git dir (never in
+		# the working tree, never committed, no credentials).
+		ident=$(cd "$WT" && bash "$SCRIPT_DIR/pr-handoff.sh" identity 2>/dev/null)
+		sf="$(git -C "$WT" rev-parse --absolute-git-dir)/ticket-dev-pr"
+		{
+			echo "repo=$(printf '%s\n' "$ident" | sed -n 's/^host=//p')/$(printf '%s\n' "$ident" | sed -n 's/^repo=//p')"
+			echo "remote=origin"
+			echo "base=$BASE"
+			echo "base_sha=$(g rev-parse "$START")"
+			echo "branch=$BR"
+			echo "created=$(date '+%Y-%m-%d %H:%M')"
+			echo "status=started"
+		} >"$sf" || die "cannot write $sf"
+		echo "pr_branch=$BR (target $BASE; published only by pr-handoff.sh publish after verification)"
+	fi
 	if [ "$SET_DEFAULT" -eq 1 ]; then
 		g config ticket-dev.worktreeBase "$BASE"
 		echo "default_base=$BASE (saved in this repository's local git config)"

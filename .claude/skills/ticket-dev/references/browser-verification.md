@@ -14,12 +14,12 @@ bash <bc> detect --baseline <baseline> --untracked-at-baseline <record from pref
 - `decision=skip`: report `Browser verification: SKIP - <reason>`. If the reason says browser-facing files changed while disabled, add one line suggesting `--browser`.
 - `decision=run`: continue below.
 
-Never decide by reading code, and never run it for backend-only, docs-only or test-only changes unless `--browser` was given.
+Never decide by reading code or the ticket text, and never run it for backend-only, docs-only or test-only changes unless `--browser` was given. Projects turn it on with `browser-check.sh init` (the developer runs it; never run it yourself). `detect` also starts a clean navigation record for this ticket.
 
 ## Delegate
 
 1. Run `bash <ticket-env> --fingerprint` and keep the line.
-2. Delegate to `ticket-dev-browser-verifier` with `model` = `browser_verifier_model` (route.sh output). Give it the ticket summary, acceptance criteria, one to five concrete user journeys derived from them (page path, actions, expected visible result), the expected affected paths, the `detect` output, any test-account names from project config, and the `browser-check` and `run-check` paths.
+2. Delegate to `ticket-dev-browser-verifier` with `model` = `browser_verifier_model` and, when it is not `default`, `effort` = `browser_verifier_effort` (route.sh output). Give it the ticket summary, acceptance criteria, one to five concrete user journeys derived from them (page path, actions, expected visible result), the expected affected paths, the `detect` output, any test-account names from project config, and the `browser-check` and `run-check` paths.
 3. When it returns, run `bash <ticket-env> --fingerprint` again. If it differs, the stage changed the repository: report this under Risks and treat the browser result as INCOMPLETE.
 4. Re-run `bash <bc> validate-report <artifacts>/report.md [--required]` yourself and use its `effective=` status. It downgrades claims that lack evidence.
 
@@ -28,7 +28,10 @@ Never decide by reading code, and never run it for backend-only, docs-only or te
 - `PASS`: quote the journey lines in the report.
 - `FAIL`: confirm in the report that it is behavior (not environment). Send the failing journey, expected versus observed, and its evidence paths to the implementer as a fix round. It shares the ticket's limit of two fix rounds. Then re-run the code verifier and this stage once more.
 - `INCOMPLETE` or `SKIP` because tools, server or account were missing: report what is missing and the `setup` line from `env`. Do not install anything.
+- `INCOMPLETE` because the browser left the allowed hosts (`validate-report` names the URL; usually a redirect to an external login): report it under Risks. Never add the host or retry to get a PASS; the developer decides whether that host is a local service that belongs in `BROWSER_ALLOWED_HOSTS`.
 - With `required=yes`, any result other than PASS means the ticket cannot be reported as a clean DONE. Use PARTIAL and say why.
+
+Report line: `Browser verification: <effective status> - mode <auto|required> (<source>), <detect reason>; tool <playwright-cli version | Claude in Chrome>; journeys <run>/<passed>/<failed>; E2E <line or not configured>; artifacts <dir>`. Use only `validate-report` output and the agent's report, never your own impression.
 
 Keep the two kinds of evidence apart in the report. `Automated E2E` lines are an existing Playwright Test suite run through run-check. `Journeys` are exploratory checks the agent performed. Passing one never implies the other.
 

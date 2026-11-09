@@ -15,9 +15,13 @@
 #
 # Everything is derived from the checkout's path, so two worktrees of one repository
 # never share a temp dir, log dir, browser session or port, and every artifact can be
-# attributed to its ticket. Writes nothing inside the repository (the temp dir lives
-# under $TMPDIR). Env: TICKET_DEV_TICKET (label), TICKET_DEV_PORT (fixed port),
-# TICKET_DEV_TMP_BASE (default $TMPDIR or /tmp). Bash 3.2 compatible.
+# attributed to its ticket. Writes nothing in the working tree: the temp dir lives in
+# the checkout's own git dir (<git-dir>/ticket-dev/<key>; a linked worktree has its
+# own), where git ignores it and every process finds the same path. $TMPDIR is not
+# used for git checkouts because Claude Code's sandbox gives sandboxed commands a
+# different $TMPDIR than hooks and unsandboxed commands. Env: TICKET_DEV_TICKET
+# (label), TICKET_DEV_PORT (fixed port), TICKET_DEV_TMP_BASE (temp base; default the
+# git dir, or $TMPDIR or /tmp outside git). Bash 3.2 compatible.
 
 set -u
 set -f
@@ -32,7 +36,7 @@ while [ $# -gt 0 ]; do
 	--fingerprint) MODE=fingerprint ;;
 	--baseline) BASE=${2:-}; shift ;;
 	--untracked-at-baseline) REC=${2:-none}; shift ;;
-	-h | --help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+	-h | --help) sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
 	-*) echo "ticket-env.sh: unknown option $1" >&2; exit 2 ;;
 	*) DIR=$1 ;;
 	esac
@@ -108,7 +112,13 @@ fi
 hash=$(printf '%s' "$ROOT" | cksum | awk '{ print $1 }')
 name=$(printf '%s' "$(basename "$ROOT")" | tr -c 'A-Za-z0-9._-' '-' | cut -c1-40)
 KEY="$name-$((hash % 100000))"
-TMP_BASE=${TICKET_DEV_TMP_BASE:-${TMPDIR:-/tmp}}
+if [ -n "${TICKET_DEV_TMP_BASE:-}" ]; then
+	TMP_BASE=$TICKET_DEV_TMP_BASE
+elif [ "$IS_GIT" -eq 1 ] && _gd=$(cd "$ROOT" && cd "$(git rev-parse --git-dir 2>/dev/null)" 2>/dev/null && pwd -P); then
+	TMP_BASE=$_gd
+else
+	TMP_BASE=${TMPDIR:-/tmp}
+fi
 TMP="${TMP_BASE%/}/ticket-dev/$KEY"
 (umask 077 && mkdir -p "$TMP") 2>/dev/null || true
 PORT=${TICKET_DEV_PORT:-$((3100 + hash % 800))}
