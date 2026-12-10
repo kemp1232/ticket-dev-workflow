@@ -417,6 +417,27 @@ n=$(kv pr "$out" | sed 's/^CREATED #//')
 assert_contains "$(cat "$GH_STUB_DIR/body-$n")" "- Browser verification (exploratory, not an automated test) — Skipped
 " "browser line kept apart from automated tests"
 
+describe "browser stage due by detect: no report or a SKIP in required mode never publishes"
+new_ticket browser-due
+mkdir -p "$(tmp_of "$WT")/browser"
+printf 'decision=run\nrequired=no\nmode=auto\nts=1\n' >"$(tmp_of "$WT")/browser/detect.state"
+head0=$(git -C "$WT" rev-parse HEAD)
+c0=$(creates)
+out=$(bullets | publish "$WT" --title "Improve receipt page layout" 2>&1)
+assert_eq "$?" "1" "detect said run, no report"
+assert_contains "$out" "browser verification was due"
+assert_eq "$(git -C "$WT" rev-parse HEAD)" "$head0" "nothing committed"
+assert_eq "$(creates)" "$c0" "no PR created"
+printf 'decision=run\nrequired=yes\nmode=required\nts=1\n' >"$(tmp_of "$WT")/browser/detect.state"
+printf 'BROWSER VERIFICATION: SKIP\nLimitations: tool missing\n' >"$(tmp_of "$WT")/browser/report.md"
+out=$(bullets | publish "$WT" --title "Improve receipt page layout" 2>&1)
+assert_eq "$?" "1" "required mode: SKIP is not enough"
+assert_contains "$out" "browser verification is INCOMPLETE"
+printf 'decision=skip\nrequired=no\nmode=auto\nts=1\n' >"$(tmp_of "$WT")/browser/detect.state"
+rm -f "$(tmp_of "$WT")/browser/report.md"
+out=$(bullets | publish "$WT" --title "Improve receipt page layout" 2>&1)
+assert_eq "$?" "0" "detect skipped the stage (backend-only): publishes"
+
 describe "an existing remote branch with other commits is never overwritten"
 new_ticket collide
 git -C "$seed" push -q "$BARE" "main:refs/heads/$BR"

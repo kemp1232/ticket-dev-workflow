@@ -178,6 +178,11 @@ ttmp=$(printf '%s\n' "$tenv" | sed -n 's/^tmp=//p')
 isomode=$(printf '%s\n' "$rconf" | sed -n 's/^ISOLATION=//p')
 iso=$(bash "$SCRIPT_DIR/isolation-check.sh" --summary --project-dir "$ROOT" ${isomode:+--mode "$isomode"} 2>&1 | head -n 1)
 echo "$iso"
+# Runtime compatibility (offline, no model): installed tool versions, the ticket-dev agents'
+# definitions and hooks. Details: isolation-check.sh --runtime.
+runtime=$(TICKET_DEV_RT_RCONF="$rconf" bash "$SCRIPT_DIR/isolation-check.sh" --runtime --summary --project-dir "$ROOT" 2>&1 </dev/null | head -n 1)
+[ -n "$runtime" ] || runtime="runtime: unknown (isolation-check.sh --runtime failed)"
+echo "$runtime"
 if git -C "$ROOT" rev-parse --verify -q HEAD >/dev/null 2>&1; then
 	(cd "$ROOT" && bash "$SCRIPT_DIR/ticket-worktree.sh" claim ${SESSION:+--session "$SESSION"} 2>&1) | tr '\n' ' ' | sed 's/ $//'
 	echo
@@ -196,7 +201,16 @@ if [ "$(printf '%s\n' "$rconf" | sed -n 's/^FEEDBACK_HINTS=//p')" = on ]; then
 fi
 # Benchmark run of this ticket (local metrics, benchmark.sh report); never fails preflight.
 bench=$(printf '%s\n' "$rconf" | sed -n 's/^BENCHMARK_ENABLED=//p')
-echo "benchmark: $(bash "$SCRIPT_DIR/benchmark.sh" start --dir "$ROOT" --tmp "$ttmp" --isolation "$(printf '%s' "$iso" | sed -n 's/^isolation: mode=\([a-z]*\).*/\1/p')" --enabled "${bench:-on}" ${SESSION:+--session "$SESSION"} ${RUN:+--run "$RUN"} 2>/dev/null | head -n 1)"
+bstart=$(bash "$SCRIPT_DIR/benchmark.sh" start --dir "$ROOT" --tmp "$ttmp" --isolation "$(printf '%s' "$iso" | sed -n 's/^isolation: mode=\([a-z]*\).*/\1/p')" --enabled "${bench:-on}" ${SESSION:+--session "$SESSION"} ${RUN:+--run "$RUN"} 2>/dev/null | head -n 1)
+echo "benchmark: $bstart"
+# Versions and the runtime verdict only (never paths); recording never fails preflight.
+case "$bstart" in run=*)
+	rt_st=$(printf '%s' "$runtime" | sed -n 's/^runtime: \([A-Z]*\).*/\1/p')
+	# shellcheck disable=SC2046
+	bash "$SCRIPT_DIR/benchmark.sh" event runtime "status=${rt_st:-unknown}" $(printf '%s' "$runtime" | grep -oE '(claude_code|codex|playwright_cli)=[^ ;()]+') \
+		--dir "$ROOT" --tmp "$ttmp" >/dev/null 2>&1 </dev/null
+	;;
+esac
 
 echo
 echo "### Verification candidates"

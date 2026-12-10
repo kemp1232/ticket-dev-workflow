@@ -14,7 +14,7 @@ bash <bc> detect --baseline <baseline> --untracked-at-baseline <record from pref
 - `decision=skip`: report `Browser verification: SKIP - <reason>`. If the reason says browser-facing files changed while disabled, add one line suggesting `--browser`.
 - `decision=run`: continue below.
 
-Never decide by reading code or the ticket text, and never run it for backend-only, docs-only or test-only changes unless `--browser` was given. Projects turn it on with `browser-check.sh init` (the developer runs it; never run it yourself). `detect` also starts a clean navigation record for this ticket.
+Never decide by reading code or the ticket text, and never run it for backend-only, docs-only or test-only changes unless `--browser` was given. Projects turn it on with `browser-check.sh init` (the developer runs it; never run it yourself). `detect` also starts a clean navigation record for this ticket, moves an earlier `report.md` aside, and records its decision in `<artifacts>/detect.state`: after `decision=run`, `pr-handoff.sh publish` refuses to publish without a valid report (and applies `--required` in required mode), so a skipped or lost browser stage can never become a published PASS.
 
 ## Delegate
 
@@ -27,13 +27,19 @@ Never decide by reading code or the ticket text, and never run it for backend-on
 
 - `PASS`: quote the journey lines in the report.
 - `FAIL`: confirm in the report that it is behavior (not environment). Send the failing journey, expected versus observed, and its evidence paths to the implementer as a fix round. It shares the ticket's limit of two fix rounds. Then re-run the code verifier and this stage once more.
-- `INCOMPLETE` or `SKIP` because tools, server or account were missing: report what is missing and the `setup` line from `env`. Do not install anything.
+- `INCOMPLETE` or `SKIP` because of the environment (playwright-cli missing, Node.js older than 20, no browser binary, dependencies not installed in this checkout, dev server unavailable, failed or timed out, test account missing): this is not an application defect and never starts a fix round. Report what is missing and the `setup` line from `env` or the `server` output. Do not install anything.
 - `INCOMPLETE` because the browser left the allowed hosts (`validate-report` names the URL; usually a redirect to an external login): report it under Risks. Never add the host or retry to get a PASS; the developer decides whether that host is a local service that belongs in `BROWSER_ALLOWED_HOSTS`.
 - With `required=yes`, any result other than PASS means the ticket cannot be reported as a clean DONE. Use PARTIAL and say why.
 
 Report line: `Browser verification: <effective status> - mode <auto|required> (<source>), <detect reason>; tool <playwright-cli version | Claude in Chrome>; journeys <run>/<passed>/<failed>; E2E <line or not configured>; artifacts <dir>`. Use only `validate-report` output and the agent's report, never your own impression.
 
 Keep the two kinds of evidence apart in the report. `Automated E2E` lines are an existing Playwright Test suite run through run-check. `Journeys` are exploratory checks the agent performed. Passing one never implies the other.
+
+## Setup (developer, once per project)
+
+- `bash <bc> init` in a web project writes `.claude/ticket-dev/browser.conf` with `BROWSER_VERIFICATION=auto` and a dev command for the lockfile's package manager. It is idempotent (an enabled project is reported as such), never overwrites a file, and refuses a repository without a web framework unless `--force`.
+- `bash <bc> tools` (read-only) and `isolation-check.sh --runtime` show playwright-cli, Node.js (20+ required by its bundled playwright-core) and the browser binary (Google Chrome by default, with a fresh in-memory profile).
+- Each new worktree needs its own installed dependencies; `server start` says so instead of reporting a crash.
 
 ## Parallel worktrees
 

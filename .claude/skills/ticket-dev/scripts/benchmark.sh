@@ -407,7 +407,7 @@ start)
 		# The same ticket in a new checkout (worktree handoff): point this checkout at it.
 		write "$RUNS/$pid/$rid.jsonl" moved "key=$key" "worktree=$kind"
 	elif old=$(current_file) && ! ended "$old" && [ "$(run_key "$old")" = "$key" ] &&
-		[ "$(wc -l <"$old" | tr -d ' ')" -le 1 ] && grep -q "\"session\":\"$(clean_id "$SESSION")\"" "$old"; then
+		[ "$(grep -vc '"event":"runtime"' "$old" | tr -d ' ')" -le 1 ] && grep -q "\"session\":\"$(clean_id "$SESSION")\"" "$old"; then
 		# Preflight ran twice before anything happened (the orchestrator re-ran it): same run.
 		rid=$(basename "$old" .jsonl)
 	else

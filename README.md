@@ -58,14 +58,14 @@ This is developer tooling, not an application template. It is technology-agnosti
 
 ## Quick start
 
-Requirements: Claude Code (tested with v2.1.301; the worktree flags were checked against v2.1.314), bash, git. For draft PRs: the GitHub CLI (`gh`), signed in by you. No OpenAI key, no extra services, no `sudo`. `jq` is used when present but not required.
+Requirements: Claude Code (live-tested with v2.1.301; the worktree flags were checked against v2.1.314), bash, git. For draft PRs: the GitHub CLI (`gh`), signed in by you. No OpenAI key, no extra services, no `sudo`. `jq` is used when present but not required. Check what you have with `isolation-check.sh --runtime` (see [Runtime compatibility](#runtime-compatibility)).
 
 Optional, only for the optional features (the workflow never installs them):
 
 | Feature | Needs |
 |---|---|
 | Parallel tickets | nothing extra (`claude --worktree` is built in); `tmux` only for `--tmux` |
-| Browser verification | a dev server command for your app; `playwright-cli` (`npm install -g @playwright/cli@latest`, Node 18+, plus a browser: `playwright-cli install-browser chromium`; tested with 0.1.23), or Claude in Chrome (`claude --chrome`); `@playwright/test` only for existing E2E suites |
+| Browser verification | a dev server command for your app; `playwright-cli` (`npm install -g @playwright/cli@latest`, **Node.js 20+**: its bundled playwright-core requires it, although the CLI itself declares 18+), plus Google Chrome, which it opens by default (or `playwright-cli install-browser chrome`); tested with 0.1.23. Or Claude in Chrome (`claude --chrome`); `@playwright/test` only for existing E2E suites |
 | Codex review | Codex CLI (`npm install -g @openai/codex`, tested with 0.164) and `codex login` (ChatGPT sign-in is enough) |
 
 ```bash
@@ -585,10 +585,11 @@ bash ~/.claude/skills/ticket-dev/scripts/browser-check.sh env      # tool, URL, 
 git add .claude/ticket-dev/browser.conf                             # share it with the team
 ```
 
-- **What `init` does:** it picks the package manager from the lockfile, and the dev command only if `package.json` has a `dev` script. It never overwrites an existing file: it prints what to add instead, and `--dry-run` shows the file without writing it.
+- **What `init` does:** it picks the package manager from the lockfile (npm, pnpm, yarn or Bun), and the dev command only if `package.json` has a `dev` script. It is idempotent: in a project that already has `BROWSER_VERIFICATION=auto` or `required` it reports `status=already-enabled` and changes nothing. It never overwrites an existing file (it prints what to add instead), refuses a repository with no web framework or `index.html` unless you pass `--force`, and `--dry-run` shows the file without writing it.
 - **By hand:** copy the template [examples/project-config/browser.conf](examples/project-config/browser.conf), for example with `BROWSER_DEV_COMMAND=npx next dev -p {port}`.
 - **A backend-only project** needs nothing: `off` is the default. Write `BROWSER_VERIFICATION=off` there only to make it explicit.
-- **Tools:** `playwright-cli` with a browser (`npm install -g @playwright/cli@latest`, then `playwright-cli install-browser chromium`). You install it; the workflow never does. If it is missing, the stage reports INCOMPLETE with the setup line.
+- **Tools:** `playwright-cli` (`npm install -g @playwright/cli@latest`) on Node.js 20+, and Google Chrome, which it opens by default with a fresh in-memory profile (or `playwright-cli install-browser chrome`). You install them; the workflow never does. `browser-check.sh tools` shows what it finds. A missing tool, an old Node.js, a missing browser, uninstalled dependencies in the checkout, or a dev server that does not start are environment problems: the stage reports INCOMPLETE with the setup line, never FAIL, and no fix round starts.
+- **Your own dev command:** set `BROWSER_DEV_COMMAND` to anything that serves this checkout on `{port}` (also exported as `PORT`), for example `npm run dev -- --port {port}`, `pnpm next dev -p {port}`, `yarn dev --port {port}` or `bun run dev --port {port}`. `BROWSER_READY_TIMEOUT` (default 90 s) bounds the wait. Each new worktree needs its own `node_modules`; `server start` says so instead of reporting a crash.
 
 `{port}` is this checkout's own port, so parallel worktrees run separate dev servers. `browser-check.sh server start` runs the command (after checking it against the guard), waits up to the timeout for the URL to answer, and keeps the log in the ticket's temp dir. `server stop` stops only a server this ticket started. With no `BROWSER_DEV_COMMAND`, it only reuses a server you started yourself at `BROWSER_BASE_URL`.
 
@@ -627,6 +628,10 @@ Limitations: logged-out state only (no test account configured)
 | Guard, before each command | a URL outside the list in a `playwright-cli` command or a Claude in Chrome tool call | offline tests |
 | The browser's own origin filter (`network.allowedOrigins` in the session config, `BROWSER_BLOCK_OTHER_ORIGINS=yes`) | navigation, clicks, `fetch`, scripts and images to other hosts | live, with Chromium |
 | PostToolUse hook, after each command | a page that ended up outside the list anyway. A server-side redirect (302) passes the origin filter, as the live test shows. The hook records it, tells the agent to stop, the guard then allows only `close`, and `validate-report` will not accept PASS for that ticket | live, with Chromium |
+
+The guard also refuses `playwright-cli` commands that leave the isolated session or fake evidence: `run-code` (Playwright API code outside the page), `state-load`/`state-save` and cookie dumps (session secrets), `route` (mocked responses are not the app's behavior), `close-all`/`kill-all` (other tickets' sessions) and `attach`/`--cdp`/`--endpoint`/`--extension` (a real browser).
+
+**Publication.** `detect` records its decision for the ticket. After `decision=run`, `pr-handoff.sh publish` refuses to publish without a valid browser report, and in required mode a SKIP counts as INCOMPLETE; `detect` also moves an earlier report aside, so one ticket's PASS can never stand in for another's.
 
 The redirect check acts after the fact: the redirected request has already been sent. If your app calls an API on another local host, add that host to `BROWSER_ALLOWED_HOSTS`; never add production hosts. The guard checks every URL in commands and in Claude-in-Chrome tool calls. The agent treats page content as untrusted, uses only test accounts you name, stops at logins or CAPTCHAs it cannot pass legitimately, and never puts cookies or tokens in reports. The guard also blocks it from editing files, installing browsers, and starting servers outside `browser-check.sh`.
 
@@ -870,6 +875,72 @@ The report suggests; it never edits `routing.conf`, `SKILL.md` or the agents. `r
 
 **Optional hints.** `FEEDBACK_HINTS=on` in a project's `routing.conf` makes preflight print up to three recurring categories with their generic suggestion. It prints counts only, never notes. It is off by default, because deciding which past finding fits *this* ticket would take a model call.
 
+## Runtime compatibility
+
+`/ticket-dev` depends on the behavior of Claude Code, Git, the GitHub CLI and, optionally, the Codex CLI and Playwright CLI. One read-only command checks the installed tools against what the workflow relies on:
+
+```bash
+bash ~/.claude/skills/ticket-dev/scripts/isolation-check.sh --runtime            # or .claude/skills/... for a project install
+bash ~/.claude/skills/ticket-dev/scripts/isolation-check.sh --runtime --online   # also runs `gh auth status` (exit code only)
+```
+
+Sample output (a Linux machine with browser verification on and no Codex):
+
+```text
+Runtime compatibility (offline; nothing installed or changed):
+
+Claude Code: 2.1.341
+Codex CLI: none
+Playwright CLI: 0.1.23
+Node.js: 26.6.0
+Git: 2.43.0
+GitHub CLI: 2.45.0
+
+WARN    claude_code: 2.1.341 (newer than tested 2.1.314: untested, capabilities checked separately)
+PASS    agents: 4 ticket-dev agents: frontmatter, tools, model aliases and guard hooks valid (...)
+PASS    config: routing.conf and browser.conf values and model aliases valid
+PASS    guard: offline self-test: blocks push, gh, edits by read-only agents, installs, external URLs; allows tests
+PASS    git: 2.43.0 (tested); worktree add --no-track and worktree list available
+PASS    gh: 2.45.0 (tested); pr create/list options present; authentication not checked offline (...)
+SKIP    codex: not configured and not installed (opt-in: --codex-review or CODEX_REVIEW_ROUTES)
+PASS    node: 26.6.0 (tested) (playwright-cli needs 20+)
+PASS    playwright_cli: 0.1.23 (tested); open --config, snapshot --filename, screenshot, console, requests, resize, close present
+PASS    browser_binary: /usr/bin/google-chrome-stable
+
+Claude Code: SUPPORTED (untested version)
+Codex review: NOT CONFIGURED
+Browser verification: AVAILABLE (BROWSER_VERIFICATION=auto)
+GitHub PR handoff: AVAILABLE (auth unverified)
+runtime=WARN
+```
+
+| Status | Meaning |
+|---|---|
+| `PASS` | verified: the version is one this workflow was tested with, and the options it needs are present |
+| `WARN` | an untested (newer or older) version, an unparseable version, or an optional capability unavailable. Never stops a ticket |
+| `BLOCKED` | a required capability is missing: no ticket-dev agents, an agent without its guard hook or with edit tools it must not have, a guard that does not block, no Git worktree support, a Claude Code too old for `ISOLATION=strict`, or Playwright CLI/Node.js unusable while `BROWSER_VERIFICATION=required`. Exit code 3 |
+| `SKIP` | the feature is not configured here (browser off, Codex not opted in, PR publication off or not a GitHub repository) |
+
+How it decides, without a model and without network:
+- **Capabilities, not version numbers.** Each tool's `--help` is checked for the options the scripts use: `codex exec review --commit` (and the read-only options), `gh pr create --draft --body-file` and `gh pr list --json --jq`, `git worktree add --no-track`, `playwright-cli open --config` and `snapshot --filename`. A newer version is never rejected for being newer; it is `WARN` until someone tests it, and its capabilities are still checked.
+- **Agents.** The definitions Claude Code will load (project, then user, then beside the skill) must have a name, description and explicit tools list; the explorer, verifier and browser verifier no edit tools; every agent a `PreToolUse` hook that runs `guard.sh` in its own mode for each tool it guards (the browser verifier also its `PostToolUse` navigation hook); no `permissionMode` that bypasses approvals; a guard script where the hook will look for it. Unknown model aliases are `WARN`.
+- **Guard self-test.** Eight offline hook calls (JSON on stdin, as Claude Code sends them) must be blocked or allowed as expected. Run `tests/test_guard.sh` for the full set; Claude Code's own `/status` and `/doctor` complement this, they do not replace it.
+- **GitHub authentication** is not checked offline (it needs the network); `pr-handoff.sh` checks it before committing, and `--online` checks it now.
+- **Preflight** prints a one-line summary (`runtime: PASS|WARN|BLOCKED claude_code=... codex=... playwright_cli=...`) without the `--help` probes or the guard self-test, and records the status and versions (never paths) on the benchmark run. On `BLOCKED` the ticket stops before editing anything.
+
+**Versions.** "Tested" means the workflow was actually exercised with that version, as listed; anything else is reported as untested, not as unsupported.
+
+| Tool | Minimum | Tested with (how) | Newer |
+|---|---|---|---|
+| Claude Code | none enforced; 2.1.292 for `EFFORT_ROUTING=on`, 2.1.314 for `ISOLATION=strict` | 2.1.314 (live sessions on 2.1.301, worktree flags on 2.1.314). 2.1.341: offline suite, version and `--help` checks only, no live `/ticket-dev` run | `WARN`, capabilities checked |
+| Codex CLI | a version with `codex exec review --commit` | 0.164 (live review, `tests/live.sh`); offline suite with a stub | `WARN` |
+| Playwright CLI | `open --config`, `snapshot --filename`, network `allowedOrigins` in the config | 0.1.23 (live browser test; options re-checked against 0.1.23's `--help`). No visible-only locator option exists in 0.1.23, so none is used | `WARN` |
+| Node.js | 20 (playwright-core 1.65's `engines`), only for browser verification | 26.6.0 (local test server, offline suite) | `WARN` |
+| Git | `worktree add --no-track` | 2.43.0 (offline suite, real Git) | `WARN` |
+| GitHub CLI | `pr create --draft --body-file`, `pr list --json --jq` | 2.45.0 (options checked against its `--help`; publication tests use a stub `gh`, never real GitHub) | `WARN` |
+
+When you upgrade a tool, run `--runtime`; to promote a new version to "tested", run the matching opt-in live test (`tests/smoke.sh` with `TICKET_DEV_LIVE=1`, or `tests/live.sh`) and then update the `TESTED_*` values at the top of the runtime section in `isolation-check.sh`. Nothing is installed or upgraded for you.
+
 ## Execution isolation
 
 Five independent layers. Each covers something the others do not:
@@ -953,6 +1024,7 @@ These are system security changes, so nothing here applies them; `isolation-chec
 | Creating a worktree in-session (`ticket-worktree.sh create`) | Refused: `.claude/` is a protected path. The orchestrator stops and asks you to run the same command in your terminal. |
 | `git fetch` of the base branch, `npm ci` in a new worktree | Network is refused unless you approve the host. `create` falls back to the cached branch and says so. A failed install is reported, never worked around. |
 | Codex review | Needs network to OpenAI. Approve the host, or the review reports INCOMPLETE. |
+| Draft-PR publication (`pr-handoff.sh publish`) | The commit is written to the ticket branch inside the checkout. `git push` and `gh` need network to GitHub: refused, publication reports PARTIAL with the local commit kept and the exact retry command. Approve the host or run the retry yourself; nothing retries outside the sandbox and nothing force-pushes. |
 | Browser verification | On Linux, each sandboxed command has its own network namespace, and `allowLocalBinding` has no effect there, so a dev server started by one sandboxed command and a browser started by another are not expected to reach each other. Not verified here. Either start the dev server yourself outside Claude Code (`browser-check.sh` reuses it when `BROWSER_DEV_COMMAND` is empty), or add a narrow, explicit `sandbox.excludedCommands` entry for `playwright-cli` and check its pattern syntax in `/sandbox`. That runs those commands outside the sandbox, still behind the guard's URL checks and the origin filter. |
 
 ### Strict mode for unattended runs
@@ -1023,7 +1095,7 @@ What it does **not** do is claim savings. Whether the light route on Haiku is ch
 ## Testing
 
 ```bash
-bash tests/run.sh                    # offline: ~1,800 assertions, temp dirs and a temp HOME only
+bash tests/run.sh                    # offline: ~2,000 assertions, temp dirs and a temp HOME only
 TICKET_DEV_LIVE=1 bash tests/smoke.sh   # also runs real /ticket-dev sessions (uses Claude usage)
 TICKET_DEV_LIVE_CODEX=1 bash tests/live.sh   # real Codex review of a synthetic repo (ChatGPT plan usage)
 ```
@@ -1037,7 +1109,8 @@ TICKET_DEV_LIVE_CODEX=1 bash tests/live.sh   # real Codex review of a synthetic 
 | `test_preflight.sh` | Baseline isolates new changes, nothing in the repo is modified, non-git and empty repos, project config; secret scanning |
 | `test_install.sh` | Dry run, foreign files untouched, conflicts, `--force` backups, upgrades, uninstall of modified files, project install, precedence warning |
 | `test_worktree.sh` | Launcher with a stub `claude`: validation, name and branch conflicts, missing tools, refusal inside sessions, two concurrent workers isolated from each other and from the developer's work, per-worktree baselines, temp dirs, ports and logs, list/status/diff/resume, clean refusing dirty, untracked, ignored or locked worktrees, safe branch deletion |
-| `test_browser.sh` | Detection (frontend vs backend, docs, tests; API routes, server modules and migrations inside frontend folders; SvelteKit vs Express routes; non-web projects), off/auto/required and overrides, `init` that never overwrites, URL policy, the browser's origin filter config, Claude in Chrome opt-in, redirect violations (hook, guard stop, validator), separate ports/sessions/artifacts per worktree, tool discovery without installs, dev server unavailable, refused, crashed, timed out, reused and stopped, a simulated passing and failing journey against a real local server, report validation |
+| `test_runtime.sh` | Stub `claude`, `codex`, `gh`, `playwright-cli` and `node`, real Git: versions detected and printed; tested, newer (WARN, never rejected) and unparseable versions; missing optional tools (SKIP when not configured, WARN or BLOCKED when needed); missing CLI options (Codex `--commit`, `gh --draft`, `playwright-cli open --config`); Node.js older than 20; Claude Code minimums for strict isolation and effort routing; invalid routing and browser config; agent definitions (missing hook, wrong guard mode, unguarded Bash, edit tools on read-only agents, no tools list, `bypassPermissions`, missing PostToolUse, unknown model, missing agents, missing guard, user-level and plugin layouts); a guard that allows everything is BLOCKED; no network without `--online`; preflight's runtime line and benchmark event; an interrupted worktree ticket resumed by a new process keeps its unpushed commit, branch, temp dir, port and claim |
+| `test_browser.sh` | Detection (frontend vs backend, docs, tests; API routes, server modules and migrations inside frontend folders; SvelteKit vs Express routes; non-web projects), off/auto/required and overrides, `init` that never overwrites (idempotent, web projects only unless `--force`, custom settings kept), a stale report moved aside and the decision recorded, Node.js 20+, missing browser binary and uninstalled dependencies reported as setup problems, blocked `playwright-cli` escape hatches, benchmark detection and journey fields, URL policy, the browser's origin filter config, Claude in Chrome opt-in, redirect violations (hook, guard stop, validator), separate ports/sessions/artifacts per worktree, tool discovery without installs, dev server unavailable, refused, crashed, timed out, reused and stopped, a simulated passing and failing journey against a real local server, report validation |
 | `test_effort.sh` | Effort off: identical output and no level requested; on: models and routes unchanged, per-route and per-agent levels, raised for uncertainty, concurrency and HIGH risk, never lowered by a `--model` override; invalid and inverted config; old Claude Code, `CLAUDE_CODE_EFFORT_LEVEL` and models without effort reported; the applied level recorded once per run and agent from mocked hook input, with and without `jq`; requested vs applied in the report; still one implementer |
 | `test_feedback.sh` | Linked, unlinked, unknown and foreign runs; invalid categories, severities, paths and notes (credentials, diffs, multi-line, too long); duplicates (also racing); update and delete; persistence across worktrees; 16 concurrent writers; counts per category and ticket; three-ticket recurrence, one-ticket repeats and unlinked records excluded; time window and repository grouping; policy files untouched; hints off by default and notes never shown; subagents cannot write feedback |
 | `test_isolation.sh` | Mocked platform: readiness reports configuration per file and precedence, never "active" without evidence; missing bubblewrap/socat; strict mode refuses unless observed and strictly configured (and version ≥ 2.1.314); the check writes nothing; temp dir in each checkout's git dir; other worktrees untouched; guard scratch paths cannot reach `.git/config` or escape with `..`; `[BLOCKED]` vs `[FAIL]` in run-check; the example settings stay strict |

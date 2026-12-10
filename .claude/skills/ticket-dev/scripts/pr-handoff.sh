@@ -326,8 +326,17 @@ else
 	[ "$v" = PASS ] || refuse "verification verdict is ${v:-unknown}, not PASS (coverage-check.sh validate)"
 	BR_REPORT="$TMPD/browser/report.md"
 	BROWSER=""
+	# browser-check.sh detect records its decision: a stage it said must run cannot be
+	# skipped by publishing without a report, and required mode never accepts SKIP.
+	br_decision=$(sed -n 's/^decision=//p' "$TMPD/browser/detect.state" 2>/dev/null)
+	br_required=$(sed -n 's/^required=//p' "$TMPD/browser/detect.state" 2>/dev/null)
+	if [ "$br_decision" = run ] && [ ! -f "$BR_REPORT" ]; then
+		refuse "browser verification was due (browser-check.sh detect: decision=run) but no browser report was saved for this checkout"
+	fi
 	if [ -f "$BR_REPORT" ]; then
-		bo=$(cd "$TOP" && TICKET_DEV_BENCHMARK=off bash "$SCRIPT_DIR/browser-check.sh" validate-report "$BR_REPORT" 2>&1 </dev/null)
+		set -- validate-report "$BR_REPORT"
+		[ "$br_required" = yes ] && set -- "$@" --required
+		bo=$(cd "$TOP" && TICKET_DEV_BENCHMARK=off bash "$SCRIPT_DIR/browser-check.sh" "$@" 2>&1 </dev/null)
 		be=$(printf '%s\n' "$bo" | sed -n 's/^effective=//p')
 		case "$be" in PASS | SKIP) ;; *) refuse "browser verification is ${be:-invalid}, not PASS (browser-check.sh validate-report)" ;; esac
 		if [ "$be" = PASS ]; then

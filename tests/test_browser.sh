@@ -6,6 +6,14 @@
 . "$(dirname "$0")/lib.sh"
 
 BC="$SCRIPTS/browser-check.sh"
+# Node.js and the browser binary as playwright-cli would see them: stubs, so results never
+# depend on the machine (the real node, if any, still runs the local test server).
+NODEDIR="$TEST_TMP/nodebin"
+mkdir -p "$NODEDIR"
+for v in 22.11.0 18.19.0; do printf '#!/bin/sh\necho v%s\n' "$v" >"$NODEDIR/node-$v"; done
+printf '#!/bin/sh\nexit 0\n' >"$NODEDIR/chrome"
+chmod +x "$NODEDIR"/*
+export TICKET_DEV_NODE_BIN="$NODEDIR/node-22.11.0" TICKET_DEV_CHROME_CANDIDATES="$NODEDIR/chrome"
 bc() { (cd "$P" && bash "$BC" "$@"); }
 P="$TEST_TMP/web"
 new_repo "$P"
@@ -451,5 +459,101 @@ e2=$(cd "$TEST_TMP/web-wt" && TICKET_DEV_PLAYWRIGHT_CLI="$STUB" bash "$BC" env)
 [ "$(kv exploratory_cmd "$e1")" != "$(kv exploratory_cmd "$e2")" ] && pass || fail "same browser session in two worktrees"
 [ "$(kv artifacts "$e1")" != "$(kv artifacts "$e2")" ] && pass || fail "same artifact dir in two worktrees"
 assert_contains "$(cd "$TEST_TMP/web-wt" && bash "$BC" server stop)" "nothing started by this ticket" "a worktree never stops the other's server"
+
+
+describe "tools and setup: Node.js 20+, a browser binary, installed dependencies (never installed for you)"
+setconf BROWSER_VERIFICATION=auto
+out=$(TICKET_DEV_PLAYWRIGHT_CLI="$STUB" bc tools)
+assert_eq "$?" "0" "all present"
+assert_contains "$out" "playwright_cli_version=0.1.0"
+assert_contains "$out" "node=22.11.0"
+assert_contains "$out" "node_ok=yes"
+assert_contains "$out" "browser_binary=$NODEDIR/chrome"
+out=$(TICKET_DEV_PLAYWRIGHT_CLI="$STUB" TICKET_DEV_NODE_BIN="$NODEDIR/node-18.19.0" bc tools)
+assert_eq "$?" "3" "old Node is unavailable"
+assert_contains "$out" "node_ok=no (found 18.19.0; playwright-cli needs Node.js 20+"
+out=$(TICKET_DEV_PLAYWRIGHT_CLI="$STUB" TICKET_DEV_NODE_BIN="$NODEDIR/node-18.19.0" bc env)
+assert_contains "$out" "exploratory=unavailable" "unsupported Node: no exploratory commands"
+assert_contains "$out" "needs Node.js 20+"
+assert_contains "$out" "upgrade Node yourself"
+assert_not_contains "$out" "exploratory_open=" "never offers a command that cannot run"
+out=$(TICKET_DEV_PLAYWRIGHT_CLI="$STUB" TICKET_DEV_NODE_BIN="$NODEDIR/missing-node" bc env)
+assert_contains "$out" "Node.js was not found"
+out=$(TICKET_DEV_PLAYWRIGHT_CLI="$STUB" TICKET_DEV_CHROME_CANDIDATES="$NODEDIR/none" PLAYWRIGHT_MCP_EXECUTABLE_PATH= bc env)
+assert_contains "$out" "exploratory=playwright-cli" "missing Chrome is a warning, not a guess"
+assert_contains "$out" "browser_binary=not found"
+assert_contains "$out" "install-browser chrome' yourself"
+assert_contains "$(TICKET_DEV_PLAYWRIGHT_CLI= PATH=/usr/bin:/bin bc tools)" "playwright_cli=missing"
+setconf 'BROWSER_DEV_COMMAND=npm run dev -- --port {port}'
+out=$(bc server start)
+assert_eq "$?" "3" "dependencies missing in this checkout"
+assert_contains "$out" "dependencies are not installed"
+assert_contains "$out" "never installs"
+assert_no_file "$P/node_modules" "nothing installed"
+
+describe "detect: a stale report never stands in for this run; the decision is recorded"
+setconf BROWSER_VERIFICATION=auto
+ART=$(kv artifacts "$(TICKET_DEV_PLAYWRIGHT_CLI="$STUB" bc env)")
+printf 'BROWSER VERIFICATION: PASS\n' >"$ART/report.md"
+printf 'export const Btn = () => null\n' >"$P/src/components/Btn.tsx"
+out=$(det)
+assert_eq "$(kv decision "$out")" "run"
+assert_no_file "$ART/report.md" "old report moved aside"
+assert_file "$ART/report.md.prev"
+assert_contains "$(cat "$ART/detect.state")" "decision=run"
+assert_contains "$(cat "$ART/detect.state")" "required=no"
+reset_changes
+printf 'package api\n// x\n' >"$P/internal/api/handler.go"
+out=$(det)
+assert_eq "$(kv decision "$out")" "skip" "backend-only"
+assert_contains "$(cat "$ART/detect.state")" "decision=skip"
+out=$(det --override on)
+assert_contains "$(cat "$ART/detect.state")" "required=yes" "--browser forces required"
+out=$(det --override off)
+assert_contains "$(cat "$ART/detect.state")" "decision=skip" "--no-browser"
+reset_changes
+
+describe "init: idempotent, web projects only unless forced"
+out=$(cd "$I" && rm -f .claude/ticket-dev/browser.conf && bash "$BC" init && bash "$BC" init)
+assert_eq "$?" "0" "second init succeeds"
+assert_contains "$out" "status=already-enabled (BROWSER_VERIFICATION=auto"
+assert_contains "$out" "node_modules is missing" "first init points at missing dependencies"
+c1=$(cat "$I/.claude/ticket-dev/browser.conf")
+printf '%s\nBROWSER_READY_TIMEOUT=30\n' "$c1" >"$I/.claude/ticket-dev/browser.conf"
+(cd "$I" && bash "$BC" init >/dev/null)
+assert_contains "$(cat "$I/.claude/ticket-dev/browser.conf")" "BROWSER_READY_TIMEOUT=30" "custom settings preserved"
+B="$TEST_TMP/backend"
+new_repo "$B"
+printf '{ "dependencies": { "express": "4.0.0" } }\n' >"$B/package.json"
+out=$(cd "$B" && bash "$BC" init)
+assert_eq "$?" "1" "non-web project refused"
+assert_contains "$out" "refused=no web framework"
+assert_no_file "$B/.claude/ticket-dev/browser.conf" "nothing written"
+out=$(cd "$B" && bash "$BC" init --force)
+assert_eq "$?" "0" "--force"
+assert_file "$B/.claude/ticket-dev/browser.conf"
+
+describe "browser guard: no escape hatches from the isolated session"
+for c in "playwright-cli -s=td-x run-code 'async page => page.context().browser()'" "playwright-cli -s=td-x run-code --filename=x.js" \
+	"playwright-cli -s=td-x state-load /home/me/auth.json" "playwright-cli -s=td-x state-save /tmp/s.json" "playwright-cli -s=td-x cookie-list" \
+	"playwright-cli -s=td-x cookie-get session" "playwright-cli -s=td-x kill-all" "playwright-cli -s=td-x close-all" \
+	"playwright-cli -s=td-x route '**/api/*' --body x" "playwright-cli -s=td-x attach --cdp=chrome" "playwright-cli -s=td-x open --config c.json --cdp=http://127.0.0.1:9222" \
+	"playwright-cli -s=td-x open --config c.json --endpoint ws://127.0.0.1:1"; do
+	deny_b "$c"
+done
+allow_b "playwright-cli -s=td-x fill e5 'route'"
+allow_b "playwright-cli -s=td-x requests --filter route"
+allow_b "playwright-cli -s=td-x eval 'document.title'"
+allow_b "playwright-cli -s=td-x resize 390 844"
+
+describe "benchmark: detection and journey counts recorded, no paths or report text"
+evs=$(find "$HOME/.local/state/ticket-dev/runs" -path '*/web-*' -name '*.jsonl' -exec cat {} + 2>/dev/null)
+assert_contains "$evs" '"event":"browser_detect","decision":"'
+assert_contains "$evs" '"frontend_files":"'
+assert_contains "$evs" '"event":"browser","verdict":"'
+assert_contains "$evs" '"passed":"'
+assert_contains "$evs" '"duration":"'
+assert_not_contains "$evs" "$P/" "no repository paths"
+assert_not_contains "$evs" "Scenario" "no report text"
 
 finish

@@ -36,6 +36,8 @@ In a worktree (`worktree=linked`) work only in that checkout and use its own `tm
 
 **Isolation.** If preflight's `isolation:` line shows `mode=strict`, run `<isolation-check>` through the Bash tool before step 2 (it must run inside the session's sandbox to observe it). On `isolation=BLOCKED` (exit 3), edit nothing: report BLOCKED with its `reasons=` and stop (`<benchmark> stop BLOCKED reason=isolation`). In any mode, when the sandbox or a permission rule refuses something (`[BLOCKED]` from run-check, `Read-only file system`, `Operation not permitted`, a host refused by the sandbox proxy, a denied tool call): never retry it unsandboxed or with broader access, never count it as a code failure or a pass, and never change settings yourself. Stop at a gate that names the command, the refused path or host, and the setting that would allow it (see the README's Execution isolation section); the developer decides.
 
+**Runtime.** Preflight's `runtime:` line is an offline compatibility check (tool versions, these agents' definitions and guard hooks). On `runtime: BLOCKED`, run `<isolation-check> --runtime`, edit nothing, report BLOCKED with its BLOCKED lines and stop (`<benchmark> stop BLOCKED reason=runtime`). `WARN` (an untested version, an optional tool missing) never stops a ticket; mention it under Risks only when the stage it names runs.
+
 **Stop and resume.** Whenever this ticket stops, first run, in one Bash call, `<ticket-worktree> release --session <session>` (so a finished chat never makes the next ticket look busy) followed by the benchmark record:
 - the step 10 report: `<benchmark> stop DONE|PARTIAL ticket=<id if the ticket has one>`; BLOCKED: `<benchmark> stop BLOCKED`; Cancel: `<benchmark> stop CANCELLED`;
 - a gate that waits for the developer: `<benchmark> pause questions|approval|plan|gpt`; PLAN ONLY: `<benchmark> pause plan-only`.
@@ -142,6 +144,7 @@ Routing: complexity C, risk R -> route (model, effort E | default): reason. Esca
 Changes: file - what changed (from git diff --stat <baseline>)
 Checks: verbatim [PASS]/[FAIL]/[SKIP]/[TIMEOUT] lines; not run: name - why
 Browser verification: PASS | FAIL | INCOMPLETE | SKIP - mode (auto | required) and detect's reason; tool; journeys run/passed/failed (validate-report); E2E line; artifacts dir
+Runtime: preflight's `runtime:` status and any WARN that affected a stage that ran | PASS
 Execution isolation: mode standard | strict; sandbox observed | not observed | not configured; blocked operations: none | command - refused path/host - setting that would allow it
 Independent review: not required | Claude: N findings, M fixed, rest under Risks | unavailable
 Cross-model review: not requested | Codex PASS | FINDINGS (n: x VERIFIED, y fixed) | INCOMPLETE | SKIP - reason

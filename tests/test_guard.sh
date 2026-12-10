@@ -120,6 +120,18 @@ for c in 'playwright-cli -s=td-a open --config /tmp/c.json https://shop.example.
 	'kill 1234' 'rm -rf .next' 'echo x > src/app.tsx' 'git checkout -- src' 'npx playwright test -u' 'npm install'; do
 	deny browser "$c"
 done
+
+describe "browser: playwright-cli commands that leave the isolated session are blocked"
+for c in "playwright-cli -s=td-a run-code 'async page => 1'" 'playwright-cli -s=td-a state-load auth.json' \
+	'playwright-cli -s=td-a state-save /tmp/td/s.json' 'playwright-cli -s=td-a cookie-list' 'playwright-cli -s=td-a cookie-get sid' \
+	'playwright-cli -s=td-a kill-all' 'playwright-cli -s=td-a close-all' "playwright-cli -s=td-a route '**/api/**'" \
+	'playwright-cli -s=td-a attach --cdp=chrome' 'playwright-cli -s=td-a open --config /tmp/c.json --extension=chrome'; do
+	deny browser "$c"
+done
+for c in "playwright-cli -s=td-a fill e4 'run-code route kill-all'" 'playwright-cli -s=td-a requests --filter /route/' \
+	"playwright-cli -s=td-a eval 'document.title'" 'playwright-cli -s=td-a close'; do
+	allow browser "$c"
+done
 bash "$G" browser --edit src/app.tsx 2>/dev/null && fail "browser verifier edited" || pass
 bash "$G" browser --url https://bank.example.com 2>/dev/null && fail "MCP navigation to production" || pass
 bash "$G" browser --url http://localhost:3000/cart && pass || fail "MCP navigation to localhost"

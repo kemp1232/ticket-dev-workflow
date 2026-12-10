@@ -110,6 +110,15 @@ EOF
 	$PW resize 390 844 >/dev/null
 	$PW screenshot --filename="$ART/live-mobile.png" >/dev/null
 	assert_file "$ART/live-mobile.png" "mobile screenshot"
+	# Console, network and exit statuses as the verifier uses them (real playwright-cli).
+	$PW eval "console.error('ticket-dev live probe'), 1" >/dev/null 2>&1
+	out=$($PW console error 2>&1)
+	assert_eq "$?" "0" "console exit status"
+	assert_contains "$out" "ticket-dev live probe" "console errors are observable"
+	out=$($PW requests --all 2>&1)
+	assert_eq "$?" "0" "requests exit status"
+	$PW click e99999 >/dev/null 2>&1 && fail "a click on a missing ref reported success" || pass
+	assert_eq "$(cd "$W" && bash "$SCRIPTS/browser-check.sh" tools >/dev/null; echo $?)" "0" "tools: playwright-cli, Node.js and a browser present"
 	post() { jq -Rs '{tool_name:"Bash",tool_response:{stdout:.}}' | (cd "$W" && bash "$SCRIPTS/guard.sh" browser-post 2>&1); }
 	$PW goto "http://127.0.0.1:$TICKET_DEV_PORT/" >/dev/null
 	$PW eval "document.getElementById('out').click(), 1" >/dev/null 2>&1
@@ -127,7 +136,10 @@ EOF
 	assert_contains "$(bc validate-report "$TEST_TMP/live-rep.md")" "effective=INCOMPLETE" "no PASS after leaving the allowed hosts"
 	kill "$OTHER_PID" 2>/dev/null
 	$PW close >/dev/null 2>&1
+	sess=$(printf '%s' "$PW" | sed -n 's/.*-s=\([^ ]*\).*/\1/p')
+	playwright-cli list 2>/dev/null | grep -q -- "$sess.*open" && fail "browser session still open after close" || pass
 	bc server stop >/dev/null
+	assert_contains "$(bc server status 2>&1)" "down" "the ticket's dev server is gone after stop"
 	assert_eq "$(git -C "$W" status --porcelain)" "?? .claude/" "no artifacts in the repository"
 fi
 

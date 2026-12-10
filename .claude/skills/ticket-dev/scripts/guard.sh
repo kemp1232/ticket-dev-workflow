@@ -11,7 +11,8 @@
 #   browser    verify rules, plus: every URL (in commands and MCP browser tools) must
 #              pass browser.conf's host allowlist, playwright-cli must use a named
 #              session opened with the ticket's --config (artifacts outside the repo)
-#              and never attach to a real browser or profile, dev servers start only through
+#              and never attach to a real browser or profile (nor use run-code, storage
+#              state or cookie dumps, close-all/kill-all, or route mocks), dev servers start only through
 #              browser-check.sh, and browser/skill installs are blocked. Claude in Chrome
 #              tools need BROWSER_ALLOW_CHROME=yes, and once the browser has reached a
 #              page outside the allowed hosts, only closing the session and reporting remain
@@ -499,8 +500,24 @@ browser_segment() {
 			esac
 			;;
 		esac
-		case "$_bs" in *" attach "* | *" --persistent "* | *" --profile "* | *" --profile="* | *" --extension "*)
+		case "$_bs" in *" attach "* | *" --persistent "* | *" --profile "* | *" --profile="* | *" --extension "* | *" --extension="* | \
+			*" --cdp "* | *" --cdp="* | *" --endpoint "* | *" --endpoint="*)
 			block "do not attach to a real browser or use a persistent profile; the ticket uses an isolated in-memory session" ;;
+		esac
+		# The subcommand: the first word after playwright-cli that is not an option.
+		_sub=$(printf '%s' "$_bs" | sed -E 's/.*playwright-cli(( +-[^ ]+)*) +([^ -][^ ]*).*/\3/')
+		case "$_sub" in
+		# run-code executes Playwright API code outside the page (it could launch another
+		# browser with a real profile, bypassing the session's config); saved or loaded
+		# storage state and cookie dumps carry session secrets.
+		run-code | state-load | state-save | cookie-get | cookie-list)
+			block "playwright-cli $_sub is not used: it can leave the isolated session or expose session secrets. Use snapshot, eval and the page itself" ;;
+		# Other tickets' sessions run in parallel worktrees; only this ticket's session is closed.
+		close-all | kill-all)
+			block "playwright-cli $_sub would end other tickets' browser sessions; close only this ticket's session (<cmd> close)" ;;
+		# Journeys check the real local app: mocked responses are not evidence of its behavior.
+		route)
+			block "playwright-cli route mocks network responses; journeys must observe the real local app. Report what cannot be reached without mocking as a limitation" ;;
 		esac
 	fi
 	return 0

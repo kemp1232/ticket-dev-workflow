@@ -28,7 +28,7 @@ SECRET_TICKET="Add pagination to /products; customer ACME-ZEBRA-7781 reported it
 bm event implement status=DONE
 (cd "$R" && bash "$SCRIPTS/run-check.sh" unit -- false >/dev/null)
 (cd "$R" && bash "$SCRIPTS/run-check.sh" lint --skip "no linter" >/dev/null)
-assert_eq "$(events "$F")" "start triage route check implement check check " "events in order"
+assert_eq "$(events "$F")" "start runtime triage route check implement check check " "events in order"
 assert_contains "$(grep '"event":"route"' "$F")" '"route":"light"'
 assert_contains "$(grep '"event":"route"' "$F")" '"model":"haiku"'
 assert_contains "$(grep '"event":"route"' "$F")" '"explored":"yes"'

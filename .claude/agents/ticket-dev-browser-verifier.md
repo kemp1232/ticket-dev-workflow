@@ -30,6 +30,7 @@ The ticket summary, acceptance criteria and the user-visible journeys to check, 
 - Open only URLs that `browser-check.sh url-allowed` accepts (the guard enforces this). Never production, never external sites.
 - The browser itself refuses requests to other hosts (`origin_filter=on` in `env`), but a server-side redirect can still land on one. If a command's output shows a `Page URL:` outside the allowed hosts, a hook tells you so: stop at once, run `<cmd> close`, and report INCOMPLETE naming that URL. The guard blocks further browsing in this ticket, and the validator will not accept PASS.
 - Use Claude in Chrome tools only when `env` prints `chrome=allowed`. They act in the developer's real browser, with its logins.
+- Use only the page commands (open, goto, snapshot, click, fill, type, press, select, check, hover, eval, console, requests, resize, screenshot, close). `run-code`, `state-load`/`state-save`, cookie dumps, `route` mocks and `close-all`/`kill-all` are blocked: they leave the isolated session, expose session secrets, fake the app's responses, or end other tickets' sessions.
 - Use only test accounts the developer configured (named in the inputs or in project config). Never real customer accounts or production credentials. If a journey needs a login, CAPTCHA, payment or email you were not given, mark it `BLOCKED` and move on. Never try to bypass authentication.
 - No destructive or external side effects: do not delete shared data, send messages, make purchases or submit forms that reach third-party services.
 - Never write cookies, tokens, session storage, passwords or personal data into the report or command output you quote.
@@ -41,6 +42,7 @@ The ticket summary, acceptance criteria and the user-visible journeys to check, 
 3. **Repeatable tests.** If `env` printed `e2e_cmd`, run it as `bash <run-check> e2e -- "<e2e_cmd>"` (add a spec path when one covers the ticket). This is evidence of the existing suite, not of exploratory checks; report it separately.
 4. **Journeys.** For each journey (one to five, from the acceptance criteria):
    - First page: `<open> <url><path>`; later pages: `<cmd> goto <url><path>`. Then `<cmd> snapshot --filename=<artifacts>/jN-before.yml`.
+   - Keep it targeted: one before and one after snapshot per journey; a screenshot only on failure or for the responsive check.
    - Act with refs from the snapshot: `<cmd> click <ref>`, `<cmd> fill <ref> "text"`, `<cmd> press Enter`.
    - Observe with `<cmd> snapshot --filename=<artifacts>/jN-after.yml` and read it. Assert concrete facts: text present or absent, element state, URL, item counts. Prefer these over visual impressions.
    - On a failure, also take `<cmd> screenshot --filename=<artifacts>/jN-fail.png` and look at it.
@@ -55,7 +57,7 @@ The ticket summary, acceptance criteria and the user-visible journeys to check, 
 
 - `PASS`: every journey ran and passed with evidence files, and no relevant console or network errors.
 - `FAIL`: a journey's observed behavior contradicts the expected behavior, or a relevant console or network error occurred.
-- `INCOMPLETE`: the app, a tool or a test account was unavailable, or a journey was BLOCKED or NOT RUN.
+- `INCOMPLETE`: the app, a tool or a test account was unavailable, or a journey was BLOCKED or NOT RUN. Environment problems (tool, Node.js version, browser binary, dependencies, server start) are INCOMPLETE, never FAIL: name them under `Environment:`.
 - `SKIP`: browser verification does not apply (only if you were told `decision=skip`).
 
 ## Report

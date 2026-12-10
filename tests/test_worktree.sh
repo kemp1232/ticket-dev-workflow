@@ -12,8 +12,9 @@ mkdir -p "$BIN"
 export STUB_LOG="$TEST_TMP/claude.log"
 cat >"$BIN/claude" <<'EOF'
 #!/usr/bin/env bash
-{ printf 'ARGS'; for a in "$@"; do printf ' [%s]' "$a"; done; echo
-  echo "TICKET=${TICKET_DEV_TICKET:-} PWD=$(pwd)"; } >>"$STUB_LOG"
+# One write per call, so two concurrent workers never interleave their log lines.
+line="ARGS"; for a in "$@"; do line="$line [$a]"; done
+printf '%s\nTICKET=%s PWD=%s\n' "$line" "${TICKET_DEV_TICKET:-}" "$(pwd)" >>"$STUB_LOG"
 name=""
 while [ $# -gt 0 ]; do case "$1" in --worktree) name=$2; shift ;; esac; shift; done
 [ -n "$name" ] || exit 0

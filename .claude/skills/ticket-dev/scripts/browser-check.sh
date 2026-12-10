@@ -5,15 +5,17 @@
 #   browser-check.sh detect --baseline SHA [--untracked-at-baseline BLOB|none] [--override on|off]
 #                                                should this ticket get browser verification?
 #   browser-check.sh env                         URL, tools, artifact dir, commands to use
+#   browser-check.sh tools                       read-only: playwright-cli, Node.js and browser binary found
 #   browser-check.sh server start|status|stop    the project-defined dev server for this ticket
 #   browser-check.sh url-allowed URL             exit 0 if the URL may be opened
 #   browser-check.sh validate-report FILE [--required]
 #                                                reject reports that claim more than they show
 #   browser-check.sh save-report [--required] < REPORT
 #                                                store the report in the artifact dir, then validate it
-#   browser-check.sh init [--mode auto|required] [--dry-run]
+#   browser-check.sh init [--mode auto|required] [--dry-run] [--force]
 #                                                create .claude/ticket-dev/browser.conf for this project
-#                                                (never overwrites an existing one)
+#                                                (never overwrites an existing one; idempotent; refuses
+#                                                a project with no web framework unless --force)
 #   browser-check.sh nav-check < TOOL_OUTPUT     record pages the browser reached outside the allowed
 #                                                hosts (redirects); used by the verifier's PostToolUse hook
 #   browser-check.sh nav-violations              exit 1 if this ticket's browser left the allowed hosts
@@ -24,20 +26,25 @@
 # does the interaction; this script decides, prepares and checks. Artifacts and the
 # server log go to the ticket's private temp dir, never into the repository.
 # Exit codes: 0 ok, 1 no / invalid, 2 usage, 3 unavailable, 4 failed or timed out.
-# Env (tests): TICKET_DEV_PLAYWRIGHT_CLI. Bash 3.2 compatible.
+# Env (tests): TICKET_DEV_PLAYWRIGHT_CLI, TICKET_DEV_NODE_BIN (default node),
+# TICKET_DEV_CHROME_CANDIDATES (colon-separated paths checked instead of the standard
+# Google Chrome locations). Bash 3.2 compatible.
 
 set -u
 set -f
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 SKILL_DIR=$(dirname "$SCRIPT_DIR")
+# playwright-cli 0.1.x declares Node 18+, but the playwright-core it bundles (1.65)
+# declares Node 20+ in its package.json engines; the stricter one applies.
+MIN_NODE_MAJOR=20
 
 die() { echo "browser-check.sh: $*" >&2; exit 2; }
 
 CMD=${1:-}
-[ -n "$CMD" ] || { sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+[ -n "$CMD" ] || { sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 shift
-case "$CMD" in -h | --help) sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;; esac
+case "$CMD" in -h | --help) sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;; esac
 
 SUB=""
 ARG=""
@@ -49,9 +56,11 @@ REQUIRED_FLAG=0
 PROJECT_DIR=""
 INIT_MODE=auto
 DRY=0
+FORCE=0
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--summary) SUMMARY=1 ;;
+	--force) FORCE=1 ;;
 	--mode) INIT_MODE=${2:-}; shift ;;
 	--dry-run) DRY=1 ;;
 	--baseline) BASE=${2:-}; shift ;;
@@ -189,6 +198,49 @@ stop_server() {
 	echo "server: stopped pid $_p (started by this ticket)"
 }
 
+# ------------------------------------------------------------------ tool discovery (read-only)
+# Sets PCLI (playwright-cli command or ""), PCLI_VER, NODE_VER (x.y.z or ""), NODE_OK
+# (yes | old | missing), CHROME (path or ""). Runs only --version; installs nothing.
+discover_tools() {
+	PCLI=${TICKET_DEV_PLAYWRIGHT_CLI:-}
+	if [ -z "$PCLI" ]; then
+		if command -v playwright-cli >/dev/null 2>&1; then PCLI=playwright-cli
+		elif [ -x "$ROOT/node_modules/.bin/playwright-cli" ]; then PCLI="$ROOT/node_modules/.bin/playwright-cli"; fi
+	fi
+	[ -n "$PCLI" ] && command -v "$PCLI" >/dev/null 2>&1 || PCLI=""
+	PCLI_VER=""
+	[ -z "$PCLI" ] || PCLI_VER=$("$PCLI" --version 2>/dev/null </dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+[^[:space:]]*' | head -n 1)
+	_nb=${TICKET_DEV_NODE_BIN:-node}
+	NODE_VER=""
+	NODE_OK=missing
+	if command -v "$_nb" >/dev/null 2>&1; then
+		NODE_VER=$("$_nb" --version 2>/dev/null </dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)
+		_maj=${NODE_VER%%.*}
+		case "$_maj" in '' | *[!0-9]*) NODE_OK=old ;; *) if [ "$_maj" -ge "$MIN_NODE_MAJOR" ]; then NODE_OK=yes; else NODE_OK=old; fi ;; esac
+	fi
+	# playwright-cli opens the "chrome" channel by default: the installed Google Chrome,
+	# with a fresh in-memory profile (never the developer's own profile).
+	CHROME=""
+	if [ -n "${PLAYWRIGHT_MCP_EXECUTABLE_PATH:-}" ] && [ -x "$PLAYWRIGHT_MCP_EXECUTABLE_PATH" ]; then CHROME=$PLAYWRIGHT_MCP_EXECUTABLE_PATH; return 0; fi
+	if [ -n "${TICKET_DEV_CHROME_CANDIDATES+x}" ]; then _cands=$TICKET_DEV_CHROME_CANDIDATES
+	else
+		_cands="/opt/google/chrome/chrome:/Applications/Google Chrome.app/Contents/MacOS/Google Chrome:$HOME/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+		for _c in google-chrome google-chrome-stable; do
+			_p=$(command -v "$_c" 2>/dev/null) && _cands="$_p:$_cands"
+		done
+	fi
+	_oifs=$IFS
+	IFS=:
+	for _c in $_cands; do
+		[ -n "$_c" ] && [ -x "$_c" ] && { CHROME=$_c; break; }
+	done
+	IFS=$_oifs
+	return 0
+}
+NODE_SETUP="Node.js $MIN_NODE_MAJOR+ (playwright-cli's bundled playwright-core requires it)"
+PCLI_SETUP="npm install -g @playwright/cli@latest (needs $NODE_SETUP)"
+CHROME_SETUP="install Google Chrome, or run 'playwright-cli install-browser chrome' yourself"
+
 # ------------------------------------------------------------------ change detection
 is_test_path() {
 	case "/$1" in
@@ -265,8 +317,10 @@ detect)
 	# (an Express app's routes/ is server code).
 	case " $fw " in *" next "*) FW_NEXT=1 ;; esac
 	case " $fw " in *" @sveltejs/kit "* | *" vue "* | *" nuxt "* | *" solid-js "* | *" @remix-run/react "*) FW_ROUTES=1 ;; esac
-	# A new ticket's browser stage starts with a clean navigation record.
+	# A new ticket's browser stage starts with a clean navigation record, and an earlier
+	# report can never stand in for this run's (pr-handoff.sh reads report.md).
 	[ -f "$NAVLOG" ] && mv -f "$NAVLOG" "$NAVLOG.prev" 2>/dev/null
+	[ -f "$ART/report.md" ] && mv -f "$ART/report.md" "$ART/report.md.prev" 2>/dev/null
 	fe=""
 	n=0
 	total=0
@@ -315,6 +369,15 @@ detect)
 		;;
 	esac
 	echo "required=$required"
+	# Record the decision for publication (a decision=run without a valid report blocks
+	# the draft PR) and for the benchmark's browser duration. No paths or file names.
+	decision=skip
+	[ "$mode" = required ] && decision=run
+	[ "$mode" = auto ] && [ -n "$fw" ] && [ "$n" -gt 0 ] && decision=run
+	mkdir -p "$ART" 2>/dev/null
+	printf 'decision=%s\nrequired=%s\nmode=%s\nts=%s\n' "$decision" "$required" "$mode" "$(date +%s)" >"$ART/detect.state" 2>/dev/null
+	bash "$SCRIPT_DIR/benchmark.sh" event browser_detect "decision=$decision" "mode=$mode" "required=$required" \
+		"frontend_files=$n" "changed_files=$total" --dir "$ROOT" >/dev/null 2>&1 </dev/null
 	;;
 
 env)
@@ -330,14 +393,16 @@ env)
 	else echo "server=down"; fi
 
 	# Exploratory: Playwright CLI (agent-driven, headless by default).
-	pcli=${TICKET_DEV_PLAYWRIGHT_CLI:-}
-	if [ -z "$pcli" ]; then
-		if command -v playwright-cli >/dev/null 2>&1; then pcli=playwright-cli
-		elif [ -x "$ROOT/node_modules/.bin/playwright-cli" ]; then pcli="$ROOT/node_modules/.bin/playwright-cli"; fi
-	fi
+	discover_tools
+	pcli=$PCLI
 	session="td-$(printf '%s' "${KEY:-ticket}" | tr -c 'A-Za-z0-9-' '-' | cut -c1-40)"
-	if [ -n "$pcli" ] && command -v "$pcli" >/dev/null 2>&1; then
-		ver=$("$pcli" --version 2>/dev/null </dev/null | head -n 1)
+	if [ -n "$pcli" ] && [ "$NODE_OK" != yes ]; then
+		# An environment problem, not an application defect: report it, never upgrade Node.
+		echo "exploratory=unavailable"
+		if [ "$NODE_OK" = missing ]; then echo "setup=exploratory: playwright-cli is installed but Node.js was not found; install $NODE_SETUP yourself (the workflow never installs)"
+		else echo "setup=exploratory: playwright-cli needs $NODE_SETUP, found Node ${NODE_VER:-unknown}; upgrade Node yourself (the workflow never installs)"; fi
+	elif [ -n "$pcli" ]; then
+		ver=$PCLI_VER
 		conf="$ART/playwright-cli.json"
 		# The browser itself refuses requests to other origins (navigation, fetch, assets).
 		# A server-side redirect is not caught by this; nav-check records those.
@@ -351,9 +416,11 @@ env)
 		# commands on the same -s= session write their default artifacts there too.
 		echo "exploratory_open=$pcli -s=$session open --config $conf"
 		echo "exploratory_cmd=$pcli -s=$session"
+		if [ -n "$CHROME" ]; then echo "browser_binary=$CHROME"
+		else echo "browser_binary=not found (playwright-cli opens Google Chrome by default; if 'open' fails to launch a browser: $CHROME_SETUP; that is an environment problem, report INCOMPLETE)"; fi
 	else
 		echo "exploratory=unavailable"
-		echo "setup=exploratory: npm install -g @playwright/cli@latest (Node 18+), then playwright-cli install-browser chromium (developer runs these; the workflow never installs)"
+		echo "setup=exploratory: $PCLI_SETUP, then $CHROME_SETUP if Chrome is missing (developer runs these; the workflow never installs)"
 	fi
 	if [ "$BROWSER_ALLOW_CHROME" = yes ]; then
 		echo "chrome=allowed (BROWSER_ALLOW_CHROME=yes): with 'claude --chrome' and the extension connected, mcp__claude-in-chrome__* tools may be used; they share your real browser profile and its logins"
@@ -379,6 +446,20 @@ env)
 			echo "e2e=unavailable ($cfg found but node_modules/.bin/playwright is missing; dependencies are not installed)"
 		fi
 	fi
+	;;
+
+tools)
+	discover_tools
+	echo "playwright_cli=${PCLI:-missing}"
+	echo "playwright_cli_version=$([ -n "$PCLI" ] && echo "${PCLI_VER:-unknown}" || echo none)"
+	echo "node=${NODE_VER:-missing}"
+	case "$NODE_OK" in
+	yes) echo "node_ok=yes (playwright-cli needs Node $MIN_NODE_MAJOR+)" ;;
+	old) echo "node_ok=no (found ${NODE_VER:-an unparseable version}; playwright-cli needs $NODE_SETUP)" ;;
+	*) echo "node_ok=no (Node.js not found; playwright-cli needs $NODE_SETUP)" ;;
+	esac
+	echo "browser_binary=${CHROME:-not found}"
+	[ -n "$PCLI" ] && [ "$NODE_OK" = yes ] || exit 3
 	;;
 
 server)
@@ -409,6 +490,15 @@ server)
 		if ! why=$(bash "$SCRIPT_DIR/guard.sh" verify --command "$DEV_CMD" 2>&1); then
 			echo "server: refused: BROWSER_DEV_COMMAND is blocked by the guard: $(printf '%s' "$why" | head -n 1)"
 			exit 4
+		fi
+		# A Node project whose dependencies were never installed in this checkout (a fresh
+		# worktree, for example) cannot start; say so instead of reporting a crash.
+		if [ -f "$ROOT/package.json" ] && [ ! -d "$ROOT/node_modules" ]; then
+			case " $DEV_CMD " in *" npm "* | *" npx "* | *" pnpm "* | *" yarn "* | *" bun "* | *" bunx "* | *" next "* | *" vite "* | *" nuxt "* | *" astro "*)
+				echo "server: unavailable: dependencies are not installed in $ROOT (no node_modules). Install them yourself in this checkout, then rerun; the workflow never installs"
+				exit 3
+				;;
+			esac
 		fi
 		set -m # own process group, so stop also ends the server's children
 		(cd "$ROOT" && PORT=$PORT exec nohup sh -c "$DEV_CMD" >"$SLOG" 2>&1 </dev/null) &
@@ -486,12 +576,28 @@ BROWSER_BASE_URL=http://localhost:{port}
 # Starts this checkout's own dev server on {port}. Check that your dev script passes --port through.
 BROWSER_DEV_COMMAND=$dev"
 	echo "web_project=$([ -n "$fw" ] && echo "yes ($fw)" || echo "no (no web framework or index.html found)")"
-	[ -n "$dev" ] || echo "note=no \"dev\" script in package.json: set BROWSER_DEV_COMMAND yourself, or start the server yourself before each ticket"
 	if [ -e "$conf" ]; then
-		echo "exists=$conf (left unchanged). To enable automatic verification, make sure it contains:"
+		# Idempotent: a project that already enables verification is left as it is and
+		# reported as done; any other existing file is the developer's and stays unchanged.
+		cur=$(sed -n 's/^[[:space:]]*BROWSER_VERIFICATION=[[:space:]]*\([a-z]*\).*/\1/p' "$conf" | tail -n 1)
+		case "$cur" in auto | required)
+			echo "status=already-enabled (BROWSER_VERIFICATION=$cur in $conf; left unchanged)"
+			grep -q '^[[:space:]]*BROWSER_DEV_COMMAND=[[:space:]]*[^[:space:]]' "$conf" ||
+				echo "note=BROWSER_DEV_COMMAND is empty in $conf: ticket-dev will only reuse a server you start yourself"
+			exit 0
+			;;
+		esac
+		echo "exists=$conf (left unchanged; BROWSER_VERIFICATION=${cur:-unset}). To enable automatic verification, edit it to contain:"
 		printf '%s\n' "$content" | grep -v '^#' | sed 's/^/  /'
 		exit 1
 	fi
+	if [ -z "$fw" ] && [ "$FORCE" -eq 0 ]; then
+		echo "refused=no web framework (package.json dependency) or index.html found, so automatic browser verification would never run here; nothing written. Use --force if this is a web app the detector misses (then set BROWSER_FRONTEND_PATHS)"
+		exit 1
+	fi
+	[ -n "$dev" ] || echo "note=no \"dev\" script in package.json: set BROWSER_DEV_COMMAND yourself, or start the server yourself before each ticket"
+	[ -d "$ROOT/node_modules" ] || [ ! -f "$ROOT/package.json" ] ||
+		echo "note=node_modules is missing: install dependencies yourself before a ticket needs the dev server (also in each new worktree)"
 	if [ "$DRY" -eq 1 ]; then echo "dry_run=would create $conf with:"; printf '%s\n' "$content" | sed 's/^/  /'; exit 0; fi
 	mkdir -p "$(dirname "$conf")" && printf '%s\n' "$content" >"$conf" || die "cannot write $conf"
 	echo "created=$conf"
@@ -574,8 +680,12 @@ validate-report)
 	echo "claimed=${claimed:-none}"
 	echo "effective=$effective"
 	echo "journeys=$nj passed=$np failed=$nf not_run=$no"
-	bash "$SCRIPT_DIR/benchmark.sh" event browser "verdict=$effective" "claimed=${claimed:-none}" "journeys=$nj" "failed=$nf" \
-		"valid=$([ -z "$problems" ] && echo yes || echo no)" --dir "$ROOT" >/dev/null 2>&1 </dev/null
+	# Seconds since this ticket's detect (benchmark only; empty when unknown).
+	dur=""
+	dts=$(sed -n 's/^ts=//p' "$ART/detect.state" 2>/dev/null)
+	case "$dts" in '' | *[!0-9]*) ;; *) dur=$(($(date +%s) - dts)) ;; esac
+	bash "$SCRIPT_DIR/benchmark.sh" event browser "verdict=$effective" "claimed=${claimed:-none}" "journeys=$nj" "passed=$np" "failed=$nf" \
+		${dur:+"duration=$dur"} "valid=$([ -z "$problems" ] && echo yes || echo no)" --dir "$ROOT" >/dev/null 2>&1 </dev/null
 	if [ -n "$problems" ]; then
 		echo "report: INVALID"
 		printf '%s' "$problems"
@@ -584,6 +694,6 @@ validate-report)
 	echo "report: valid"
 	;;
 
-*) die "unknown command '$CMD' (config, detect, env, server, url-allowed, validate-report, save-report, init, nav-check, nav-violations, chrome-allowed)" ;;
+*) die "unknown command '$CMD' (config, detect, env, tools, server, url-allowed, validate-report, save-report, init, nav-check, nav-violations, chrome-allowed)" ;;
 esac
 exit 0
