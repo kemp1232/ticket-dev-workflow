@@ -415,6 +415,35 @@ bash ~/.claude/skills/ticket-dev/scripts/pr-handoff.sh setup              # show
 
 `/ticket-dev --base hotfix-1.2 <ticket>` targets another branch for one ticket without changing the saved one.
 
+### Test recording, chosen once per repository
+
+The same first ticket also asks whether draft PRs should come with a screen recording of the change. The answer is saved next to the target (`ticket-dev.prRecording = on|off` in `.git/config`).
+
+```bash
+bash ~/.claude/skills/ticket-dev/scripts/pr-handoff.sh set-recording on    # or off
+bash ~/.claude/skills/ticket-dev/scripts/pr-handoff.sh set-recording ask   # ask on the next ticket
+```
+
+With recordings on, and only for tickets that get browser verification:
+
+1. **Probe.** Browser verification is the probe run, with no video. The verifier also screenshots each journey, so cut-off or unreadable text is a FAIL and gets fixed before publication.
+2. **Record.** After the draft PR exists, the browser verifier records a 1440×900 `.webm` of about 25-40 seconds (`pr-recording.sh`, see [references/pr-recording.md](.claude/skills/ticket-dev/references/pr-recording.md)):
+   - every changed section in a solid green box tagged "Changed in PR #N";
+   - unchanged context that explains the change in a dashed blue outline;
+   - a legend and a caption for each scene;
+   - the main path, other views the change appears on, fallback, empty and error states (forced by simulating a request, and captioned as simulated), and a centred 390 px phone frame with a check that nothing scrolls sideways;
+   - every PR description bullet gets a scene or is listed as "can't be shown on screen" with the reason.
+
+   The boxes, tags, legend and captions are an overlay drawn by the recording script, not part of the app. The legend says so on screen, and no application code changes.
+3. **Bugs first.** Anything wrong seen while recording (an unexpected console error, sideways scroll at phone width, wrong or unreadable text) is listed under `Findings:`. The report starts with "Bug found in the test recording:". The checker refuses a report that says "none" when the recording showed a problem.
+4. **Hand-off.** GitHub's API cannot attach videos, so the video is copied to `~/Downloads/<KEY>-pr<N>-test-recording.webm`, and you drag it into the PR editor in place of `[Test Recording to be added]`. The report lists each scene, what is not shown and why, the simulated states, and any cosmetic overlay side effects. With recordings off, the PR has no placeholder.
+
+The recording uses the dev server from `browser.conf` and its data, never production. The workflow never copies databases or sets passwords. If you want recordings on a copy of your local dev database, point `BROWSER_DEV_COMMAND` at it. If the app needs a login, name a test account in project config.
+
+### PR title
+
+The title is the ticket key and the ticket's title: `PHI-88: Say whose view the Reporting demo shows`. The key comes from the ticket text or a tracker link in it. When there is none, the workflow asks for it (or "No ticket number", which leaves the prefix out). It never guesses a key.
+
 ### One feature branch per ticket
 
 Before triage, the ticket moves into its own worktree on a new branch, for example `ticket/improve-receipt-item-validation-a1b2c3` in `.claude/worktrees/`. The branch starts from `origin/<target>`, fetched just now; if that fetch fails, nothing is created, so the ticket never starts from a stale copy. The random suffix gives each ticket run its own branch. A resumed ticket (one whose preflight shows `checkout=ticket-branch`) keeps its branch and never gets a second one. Your main checkout, its branch and its uncommitted changes are not touched. Everything in [Parallel tickets](#parallel-tickets-in-worktrees) still applies per worktree: temp dir, port, browser session and checkout claim.
@@ -423,7 +452,7 @@ Flags: `--worktree` is implied, and `--base <branch>` sets this ticket's target.
 
 ### Commit, push and draft PR
 
-After the report would say DONE, the orchestrator runs one command: `pr-handoff.sh publish`. It takes a title and 2-5 description bullets the orchestrator already wrote, and no command text. It re-checks before changing anything:
+After the report would say DONE, the orchestrator runs one command: `pr-handoff.sh publish`. It takes the ticket key, a title and 2-5 description bullets the orchestrator already wrote, and no command text. It re-checks before changing anything:
 
 - it runs on the ticket's own `ticket/` branch, with no commits made outside publication, and `origin` is still the same GitHub repository;
 - `gh` is installed and authenticated;
@@ -450,6 +479,8 @@ The description always has exactly two sections. The Testing lines come from the
 
 [Test Recording to be added]
 ```
+
+The last line is there only when a recording will be made (recordings on and browser verification passed), or when the repository has not chosen yet (see [Test recording](#test-recording-chosen-once-per-repository)).
 
 The report then shows `Pull request: Draft PR #42 https://github.com/acme/my-app/pull/42 (develop <- ticket/improve-receipt-item-validation-a1b2c3, verified on GitHub)`. Add the recording, review the PR and mark it ready for review yourself: the workflow never merges, never marks a PR ready, never requests reviewers, never adds labels and never changes repository settings.
 

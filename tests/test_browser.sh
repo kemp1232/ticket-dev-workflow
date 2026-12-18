@@ -164,6 +164,22 @@ assert_contains "$(cat "$ART/playwright-cli.json")" "\"outputDir\": \"$ART\""
 case "$ART" in "$P"*) fail "artifacts inside the repository" ;; *) pass ;; esac
 assert_eq "$(git -C "$P" status --porcelain | grep -v scratch.tsx | grep -v '.claude/')" "" "env wrote nothing into the repository"
 
+describe "test recording: off unless the repository chose it; verification is the probe"
+assert_contains "$out" "recording=off" "off when never asked"
+assert_not_contains "$out" "video=" "no video path when off"
+git -C "$P" config --local ticket-dev.prRecording off
+assert_contains "$(bc env)" "recording=off" "off when declined"
+git -C "$P" config --local ticket-dev.prRecording on
+out=$(bc env)
+assert_contains "$out" "recording=on (this run is the probe: no video"
+assert_not_contains "$out" "video=" "verification itself records nothing"
+printf 'old video' >"$ART/recording.webm"
+det >/dev/null 2>&1
+assert_no_file "$ART/recording.webm" "a new ticket's detect sets an earlier video aside"
+assert_file "$ART/recording.webm.prev" "kept as .prev"
+rm -f "$ART/recording.webm.prev"
+git -C "$P" config --local --unset ticket-dev.prRecording
+
 describe "dev server: unavailable, refused and timeout are never a pass"
 FREE=$(node -e 'const s=require("net").createServer().listen(0,"127.0.0.1",()=>{console.log(s.address().port);s.close()})' 2>/dev/null || echo 39517)
 export TICKET_DEV_PORT=$FREE
@@ -545,6 +561,12 @@ allow_b "playwright-cli -s=td-x fill e5 'route'"
 allow_b "playwright-cli -s=td-x requests --filter route"
 allow_b "playwright-cli -s=td-x eval 'document.title'"
 allow_b "playwright-cli -s=td-x resize 390 844"
+allow_b "playwright-cli -s=td-x video-start /tmp/ticket-dev/x/browser/recording.webm"
+allow_b "playwright-cli -s=td-x video-chapter 'J1 open page 2'"
+allow_b "playwright-cli -s=td-x video-show-actions"
+allow_b "playwright-cli -s=td-x video-stop"
+deny_b "playwright-cli video-start /tmp/r.webm"
+
 
 describe "benchmark: detection and journey counts recorded, no paths or report text"
 evs=$(find "$HOME/.local/state/ticket-dev/runs" -path '*/web-*' -name '*.jsonl' -exec cat {} + 2>/dev/null)

@@ -321,6 +321,8 @@ detect)
 	# report can never stand in for this run's (pr-handoff.sh reads report.md).
 	[ -f "$NAVLOG" ] && mv -f "$NAVLOG" "$NAVLOG.prev" 2>/dev/null
 	[ -f "$ART/report.md" ] && mv -f "$ART/report.md" "$ART/report.md.prev" 2>/dev/null
+	# Nor can an earlier run's video be offered for this ticket's PR.
+	[ -f "$ART/recording.webm" ] && mv -f "$ART/recording.webm" "$ART/recording.webm.prev" 2>/dev/null
 	fe=""
 	n=0
 	total=0
@@ -416,6 +418,13 @@ env)
 		# commands on the same -s= session write their default artifacts there too.
 		echo "exploratory_open=$pcli -s=$session open --config $conf"
 		echo "exploratory_cmd=$pcli -s=$session"
+		# Test recording for the draft PR: a per-repository choice (pr-handoff.sh set-recording).
+		# Verification is then the probe run (no video); pr-recording.sh records after publication.
+		if [ "$(git -C "$ROOT" config --get ticket-dev.prRecording 2>/dev/null)" = on ]; then
+			echo "recording=on (this run is the probe: no video; screenshot each journey's result and look at it)"
+		else
+			echo "recording=off"
+		fi
 		if [ -n "$CHROME" ]; then echo "browser_binary=$CHROME"
 		else echo "browser_binary=not found (playwright-cli opens Google Chrome by default; if 'open' fails to launch a browser: $CHROME_SETUP; that is an environment problem, report INCOMPLETE)"; fi
 	else

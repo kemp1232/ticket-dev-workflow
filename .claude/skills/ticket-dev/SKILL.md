@@ -131,7 +131,7 @@ Run `git diff --stat <baseline>` and compare `git status --short` with the prefl
 After a review ran, record it: `<benchmark> event review reviewer=codex|claude findings=N verified=N fixed=N` (verified: findings you confirmed in the code; fixed: fixed in a fix round).
 
 ### 9. Publish (draft PR)
-Only in a PR worktree (`pr: checkout=ticket-branch`), only when the report below would say DONE (every required check, criterion, browser verification and review passed, no open blocker, scope confirmed in step 8), and never with `--plan-only`. Follow [references/pr-handoff.md](references/pr-handoff.md): pass a short title and 2-5 description bullets built from the implementer's report and the diff; the script writes the Testing section from the verifier's evidence itself. A publication failure never changes the implementation status; report it on the `Pull request:` line.
+Only in a PR worktree (`pr: checkout=ticket-branch`), only when the report below would say DONE (every required check, criterion, browser verification and review passed, no open blocker, scope confirmed in step 8), and never with `--plan-only`. Follow [references/pr-handoff.md](references/pr-handoff.md): pass the ticket key (`--ticket PHI-88`), the ticket's title and 2-5 description bullets built from the implementer's report and the diff; the script writes the Testing section from the verifier's evidence itself. A publication failure never changes the implementation status; report it on the `Pull request:` line. When publish prints `recording=due`, record the PR's test video per [references/pr-recording.md](references/pr-recording.md).
 
 ### 10. Report
 A developer reviews every change after you. The review checklist must let them double-check each acceptance criterion quickly: name the specific test that checks it (`file:line` and the test's exact name, from the verifier and implementer reports) and a command that re-runs only that test. If no test covers a criterion, say so and point to the diff lines to read.
@@ -157,8 +157,9 @@ Review checklist:
 | AC2 <criterion> | MET, no test | diff src/y.js:9-12 | read the diff |
 Not covered by automated tests (check by hand): ... | none
 Pull request: Draft PR #N <url> (<target> <- <branch>, verified on GitHub) | PARTIAL: commit <sha> | FAILED, push SUCCESS | FAILED, PR FAILED - reason; retry: <command> | not published: --no-pr | plan only | status not DONE | publish=off | unavailable - reason
+Recording: (only with test recordings on) bugs seen while recording first, then ~/Downloads/<file>.webm to drag onto the PR's [Test Recording to be added] line, scenes, not shown, simulated, cosmetic (references/pr-recording.md) | none - reason
 Benchmark: run <run> recorded | off. If your review finds a problem: `feedback.sh add --run <run> --category <category> --note "..."` (or tell me here)
 Assumptions: ...
 Risks and follow-ups: ...
-Next: with a draft PR, review it on GitHub, add the test recording, and mark it ready for review yourself. Otherwise review `git diff <baseline>` and commit when satisfied; /clear before an unrelated ticket. In a ticket worktree: commit on its branch; once this chat is closed, `ticket-worktree.sh diff|clean <name>` from your terminal.
+Next: with a draft PR, review it on GitHub, drag the test recording from ~/Downloads into it (when the report has one), and mark it ready for review yourself. Otherwise review `git diff <baseline>` and commit when satisfied; /clear before an unrelated ticket. In a ticket worktree: commit on its branch; once this chat is closed, `ticket-worktree.sh diff|clean <name>` from your terminal.
 ```

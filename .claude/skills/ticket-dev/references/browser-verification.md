@@ -16,6 +16,8 @@ bash <bc> detect --baseline <baseline> --untracked-at-baseline <record from pref
 
 Never decide by reading code or the ticket text, and never run it for backend-only, docs-only or test-only changes unless `--browser` was given. Projects turn it on with `browser-check.sh init` (the developer runs it; never run it yourself). `detect` also starts a clean navigation record for this ticket, moves an earlier `report.md` aside, and records its decision in `<artifacts>/detect.state`: after `decision=run`, `pr-handoff.sh publish` refuses to publish without a valid report (and applies `--required` in required mode), so a skipped or lost browser stage can never become a published PASS.
 
+With test recordings on (`env` prints `recording=on`), this stage is also the probe run for the PR's video: the verifier screenshots each journey, and anything unreadable is a FAIL fixed before publication. The video itself is recorded after publication ([pr-recording.md](pr-recording.md)).
+
 ## Delegate
 
 1. Run `bash <ticket-env> --fingerprint` and keep the line.

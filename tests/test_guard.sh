@@ -132,6 +132,17 @@ for c in "playwright-cli -s=td-a fill e4 'run-code route kill-all'" 'playwright-
 	"playwright-cli -s=td-a eval 'document.title'" 'playwright-cli -s=td-a close'; do
 	allow browser "$c"
 done
+
+describe "browser: the word open in typed text or a video chapter is not an open command"
+for c in "playwright-cli -s=td-a video-chapter 'J1 open page 2'" "playwright-cli -s=td-a fill e5 'open'" \
+	'playwright-cli -s=td-a video-start /tmp/td/browser/recording.webm' 'playwright-cli -s=td-a video-show-actions' \
+	'playwright-cli -s=td-a video-stop'; do
+	allow browser "$c"
+done
+for c in 'playwright-cli -s=td-a open http://127.0.0.1:3142' 'playwright-cli -s=td-a --headed open http://127.0.0.1:3142' \
+	"playwright-cli video-chapter 'J1 open'" 'playwright-cli -s=td-a video-start /tmp/r.webm --profile=/home/me/chrome'; do
+	deny browser "$c"
+done
 bash "$G" browser --edit src/app.tsx 2>/dev/null && fail "browser verifier edited" || pass
 bash "$G" browser --url https://bank.example.com 2>/dev/null && fail "MCP navigation to production" || pass
 bash "$G" browser --url http://localhost:3000/cart && pass || fail "MCP navigation to localhost"

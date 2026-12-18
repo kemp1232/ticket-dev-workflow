@@ -160,11 +160,12 @@ Edit | Write | MultiEdit | NotebookEdit)
 esac
 [ -n "$CMD" ] || exit 0
 
-# The browser verifier hands its report to `browser-check.sh save-report <<'EOF'`, and
+# The browser verifier hands its reports to `browser-check.sh save-report <<'EOF'` and
+# `pr-recording.sh save-report <<'EOF'`, and
 # the verifier to `coverage-check.sh save <<'EOF'`. The heredoc body is data written to
 # the ticket's temp dir, not commands, so only that exact first line is checked.
 _first=$(printf '%s\n' "$CMD" | head -n 1)
-if printf '%s' "$_first" | grep -Eq "^ *bash +[^ ;|&<>]*(browser-check\.sh save-report( --required)?|coverage-check\.sh save) *<< *-?['\"]?[A-Za-z_]+['\"]? *$"; then
+if printf '%s' "$_first" | grep -Eq "^ *bash +[^ ;|&<>]*(browser-check\.sh save-report( --required)?|pr-recording\.sh save-report|coverage-check\.sh save) *<< *-?['\"]?[A-Za-z_]+['\"]? *$"; then
 	CMD=$_first
 fi
 
@@ -363,7 +364,7 @@ P='^ *([A-Za-z_][A-Za-z0-9_]*=[^ ]* )*((sudo|doas|(bash )?[^ ]*run-check\.sh [A-
 G='git( -[cC] [^ ]+| -[^ ]+)*'
 
 # modes@@extended-regex@@reason
-#   i = implement, v = verify (and browser), b = browser only,
+#   i = implement, v = verify (and browser), V = verify only (not browser), b = browser only,
 #   c = skip when --check/--diff/--dry-run is present
 #   @P@ = command position (after VAR=value words and wrappers), @G@ = git plus global options
 RULES='
@@ -441,6 +442,8 @@ iv@@@P@(playwright|playwright-cli)( [^ ]+)* install[^ ]*( |$)@@installing browse
 b@@@P@((npm|pnpm|bun) run|yarn|pnpm|npm) (dev|start|serve|preview)( |$)@@start the dev server with browser-check.sh server start (port, logs and cleanup per ticket)
 b@@@P@(next|vite|nuxt|astro|ng) (dev|start|serve|preview)( |$)@@start the dev server with browser-check.sh server start (port, logs and cleanup per ticket)
 b@@@P@(bash )?[^ ]*browser-check\.sh (detect|init|nav-check)( |$)@@detection, project setup and the navigation record belong to the orchestrator and the hook
+iV@@@P@(bash )?[^ ]*pr-recording\.sh( |$)@@the PR test recording is made by the browser verifier in its recording phase
+b@@@P@(bash )?[^ ]*pr-recording\.sh export( |$)@@copying the video out of the ticket temp dir is a step of the orchestrator, after the report is checked
 iv@@@P@mkfs[^ ]*( |$)@@system and process control is never automatic
 '
 
@@ -461,7 +464,7 @@ check_segment() {
 		_rest=${_rule#*@@}
 		_re=${_rest%%@@*}
 		_why=${_rest#*@@}
-		case "$MODE:$_modes" in implement:*i* | verify:*v* | browser:*v* | browser:*b*) ;; *) continue ;; esac
+		case "$MODE:$_modes" in implement:*i* | verify:*v* | verify:*V* | browser:*v* | browser:*b*) ;; *) continue ;; esac
 		case "$_modes:$_seg" in *c*:*" --check "* | *c*:*" --diff "* | *c*:*" --dry-run "*) continue ;; esac
 		if printf '%s' "$_seg" | grep -Eq -- "$_re"; then
 			_shown=$(printf '%s' "$_seg" | sed -E -e 's/^ +//' -e 's/ +$//' | cut -c1-120)
@@ -494,18 +497,18 @@ browser_segment() {
 		case "$_bs" in *" -s="* | *" --session="*) ;; *)
 			block "use the ticket's named session: exploratory_cmd from browser-check.sh env (playwright-cli -s=...)" ;;
 		esac
-		case "$_bs" in *" open "*)
+		# The subcommand: the first word after playwright-cli that is not an option (so the
+		# word "open" in typed text or a video chapter title is not taken for the command).
+		_sub=$(printf '%s' "$_bs" | sed -E 's/.*playwright-cli(( +-[^ ]+)*) +([^ -][^ ]*).*/\3/')
+		if [ "$_sub" = open ]; then
 			case "$_bs" in *" --config "* | *" --config="*) ;; *)
 				block "open the session with exploratory_open from browser-check.sh env (--config keeps artifacts outside the repository)" ;;
 			esac
-			;;
-		esac
+		fi
 		case "$_bs" in *" attach "* | *" --persistent "* | *" --profile "* | *" --profile="* | *" --extension "* | *" --extension="* | \
 			*" --cdp "* | *" --cdp="* | *" --endpoint "* | *" --endpoint="*)
 			block "do not attach to a real browser or use a persistent profile; the ticket uses an isolated in-memory session" ;;
 		esac
-		# The subcommand: the first word after playwright-cli that is not an option.
-		_sub=$(printf '%s' "$_bs" | sed -E 's/.*playwright-cli(( +-[^ ]+)*) +([^ -][^ ]*).*/\3/')
 		case "$_sub" in
 		# run-code executes Playwright API code outside the page (it could launch another
 		# browser with a real profile, bypassing the session's config); saved or loaded

@@ -438,6 +438,87 @@ rm -f "$(tmp_of "$WT")/browser/report.md"
 out=$(bullets | publish "$WT" --title "Improve receipt page layout" 2>&1)
 assert_eq "$?" "0" "detect skipped the stage (backend-only): publishes"
 
+describe "test recording: asked once per repository, saved in its local config"
+out=$(ph "$R" setup 2>&1)
+assert_contains "$out" "recording=unset" "never asked yet"
+assert_contains "$(ph "$R" status --summary)" "recording=unset" "preflight line"
+ph "$R" set-recording maybe >/dev/null 2>&1
+assert_eq "$?" "2" "only on, off or ask"
+ph "$R" set-recording >/dev/null 2>&1
+assert_eq "$?" "2" "a value is required"
+assert_eq "$(git -C "$R" config --get ticket-dev.prRecording)" "" "nothing saved after refusals"
+out=$(ph "$R" set-recording off 2>&1)
+assert_eq "$?" "0" "set-recording off"
+assert_eq "$(git -C "$R" config --get ticket-dev.prRecording)" "off" "saved"
+assert_contains "$(ph "$R" setup 2>&1)" "recording=off" "setup reports the choice"
+assert_contains "$(ph "$R2" setup 2>&1)" "recording=unset" "another repository keeps its own choice"
+assert_not_contains "$(git -C "$R" config --list --show-origin | grep prRecording)" ".gitconfig" "local config only"
+
+describe "recording off: no placeholder in the PR"
+new_ticket rec-off
+assert_contains "$(ph "$WT" setup 2>&1)" "recording=off" "linked worktree shares the choice"
+out=$(bullets | publish "$WT" --title "Improve receipt rounding notes" 2>&1)
+assert_eq "$?" "0" "published"
+assert_not_contains "$out" "recording=" "no recording line"
+n=$(kv pr "$out" | sed 's/^CREATED #//')
+assert_not_contains "$(cat "$GH_STUB_DIR/body-$n")" "Test Recording" "placeholder dropped"
+assert_eq "$(tail -n 1 "$GH_STUB_DIR/body-$n")" '- `npx eslint src` — Passed' "Testing section ends with the checks"
+
+describe "recording on: a passing browser probe makes the recording due after publication"
+ph "$R" set-recording on >/dev/null
+new_ticket rec-on
+B="$(tmp_of "$WT")/browser"
+mkdir -p "$B" && printf 'x\n' >"$B/j1-after.yml"
+printf 'BROWSER VERIFICATION: PASS\n- Scenario: J1 open the receipt\n  Expected: total shown\n  Observed: total shown\n  Result: PASS\n  Evidence: %s/j1-after.yml\nConsole/navigation errors: none\nResponsive checks: n/a - text only\n' "$B" >"$B/report.md"
+out=$(bullets | publish "$WT" --title "Improve receipt totals display" 2>&1)
+assert_eq "$?" "0" "published"
+n=$(kv pr "$out" | sed 's/^CREATED #//')
+assert_contains "$out" "recording=due (pr-recording.sh start --pr $n" "recording stage named with the PR number"
+assert_eq "$(tail -n 1 "$GH_STUB_DIR/body-$n")" "[Test Recording to be added]" "placeholder is the drop target"
+assert_contains "$(cat "$GH_STUB_DIR/body-$n")" "Browser verification (exploratory, not an automated test) — PASS"
+out=$(publish "$WT" --title "Improve receipt totals display" </dev/null 2>&1)
+assert_contains "$out" "recording=due" "a re-run says so again"
+
+describe "description text in <angle brackets> is wrapped in backticks (GitHub drops it as HTML)"
+new_ticket placeholders
+out=$(printf -- '- Show <client name> in the banner\n- Keep `<Banner>` and <b>bold</b> as typed\n' | publish "$WT" --title "Show the client name in the banner" 2>&1)
+assert_eq "$?" "0" "published"
+n=$(kv pr "$out" | sed 's/^CREATED #//')
+BODY=$(cat "$GH_STUB_DIR/body-$n")
+assert_contains "$BODY" '- Show `<client name>` in the banner' "placeholder wrapped"
+assert_contains "$BODY" '- Keep `<Banner>` and `<b>`bold`</b>` as typed' "code spans left alone, tags wrapped"
+
+describe "recording on, but no browser stage ran: nothing to attach"
+new_ticket rec-none
+out=$(bullets | publish "$WT" --title "Improve receipt API errors" 2>&1)
+assert_eq "$?" "0" "published"
+assert_contains "$out" "recording=none"
+n=$(kv pr "$out" | sed 's/^CREATED #//')
+assert_not_contains "$(cat "$GH_STUB_DIR/body-$n")" "Test Recording" "no empty placeholder"
+ph "$R" set-recording ask >/dev/null
+assert_eq "$(git -C "$R" config --get ticket-dev.prRecording)" "" "ask forgets the choice"
+
+describe "ticket key: the title becomes 'KEY: ticket title'"
+new_ticket phi-88
+for k in phi-88 PHI88 "PHI-88 x" "-1" "PHI-"; do
+	out=$(bullets | publish "$WT" --ticket "$k" --title "Say whose view the Reporting demo shows" 2>&1)
+	assert_eq "$?" "1" "invalid key '$k' refused"
+done
+assert_contains "$out" "not a ticket key like PHI-88"
+out=$(bullets | publish "$WT" --ticket PHI-88 --title "PHI-88: Fix" 2>&1)
+assert_eq "$?" "1" "the text after the key is still checked"
+out=$(bullets | publish "$WT" --ticket PHI-88 --title "PHI-88: Say whose view the Reporting demo shows" 2>&1)
+assert_eq "$?" "0" "published"
+assert_contains "$(cat "$GH_STUB_DIR/log")" "[--title] [PHI-88: Say whose view the Reporting demo shows]" "key written once"
+assert_eq "$(git -C "$WT" log -1 --format=%s)" "PHI-88: Say whose view the Reporting demo shows" "commit subject"
+new_ticket phi-89
+out=$(bullets | publish "$WT" --ticket PHI-89 --title "Show the account owner on the Reporting demo" 2>&1)
+assert_eq "$?" "0" "published"
+assert_contains "$(cat "$GH_STUB_DIR/log")" "[--title] [PHI-89: Show the account owner on the Reporting demo]" "key prefixed"
+out=$(publish "$WT" </dev/null 2>&1)
+assert_eq "$?" "0" "a retry without --ticket keeps the saved title"
+assert_contains "$out" "pr=EXISTING"
+
 describe "an existing remote branch with other commits is never overwritten"
 new_ticket collide
 git -C "$seed" push -q "$BARE" "main:refs/heads/$BR"

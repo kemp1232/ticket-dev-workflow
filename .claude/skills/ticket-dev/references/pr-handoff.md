@@ -12,6 +12,13 @@ Run `<pr-handoff> setup` (it lists the remote's branches without fetching, and c
 
 Never choose a branch yourself, never fall back to `main` or the remote default, and never write `ticket-dev.*` git config by hand.
 
+**Test recording.** With `setup=ready` or `setup=needed`, setup also prints `recording=`:
+
+- `on` or `off`: say it in the same line as the target ("test recording: on; change it with `pr-handoff.sh set-recording on|off|ask`").
+- `unset`: the developer has not chosen for this repository yet. Ask once with AskUserQuestion (header `Recording`), in the same call as the PR target question when that one is asked too: "Should draft PRs for `<repo>` come with a screen recording of the browser test? (saved for this repository)". Options: "Record every PR" ("after the draft PR is opened, a short video shows the change marked on screen; it is saved to ~/Downloads for you to drag into the PR's Testing section. Only tickets that get browser verification are recorded") and "No recordings" ("the PR has no recording placeholder"). Mark neither as recommended. Then run `<pr-handoff> set-recording on` or `off`. Without AskUserQuestion, ask in plain text with the other setup question.
+
+**Ticket key.** Take the tracker key (`PHI-88`: uppercase project key, dash, number) from the ticket text or a tracker link in it. If there is none, ask once (header `Ticket key`) "Which ticket number should the PR title start with?", with the option "No ticket number"; ask it together with any setup question above. Never invent or guess a key.
+
 ## 2. The ticket's feature branch
 
 Pick a slug from the ticket summary: lowercase letters, digits and dashes, at most 40 characters (`improve-receipt-item-validation`). Then, before editing anything:
@@ -33,12 +40,12 @@ A resumed ticket (`checkout=ticket-branch` in the first preflight) already has i
 
 Only when every completion gate has passed and the report will say DONE. BLOCKED, PARTIAL, PLAN ONLY, a FAIL or INCOMPLETE verdict, or a required stage that could not run (a missing tool is never a pass) means no publication: say so on the `Pull request:` line.
 
-**Title**: 8 to 72 characters, one line, what actually changed in plain words, sentence case without a final period (`Improve receipt item validation`, `Fix duplicate stamp redemption`). Not generic ("Fix bug", "Update"), no invented ticket ids. Use the ticket and the diff you already have; never call a model just for the title.
+**Title**: `<KEY>: <ticket title>`, for example `PHI-88: Say whose view the Reporting demo shows`. Pass the key with `--ticket` and only the text with `--title`; the script adds `KEY: ` (a key you already wrote at the start is not repeated). The text is the ticket's own title when it has one, otherwise what actually changed in plain words: 8 to 72 characters, one line, sentence case without a final period. Not generic ("Fix bug", "Update"). Without a key (the developer chose "No ticket number"), leave out `--ticket`. Use the ticket and the diff you already have; never call a model just for the title.
 
-**Description bullets**: 2 to 5 lines on stdin, each what changed and why it matters to a reviewer, from the implementer's report and `git diff --stat <baseline>`. No file lists, no implementation diary, nothing the diff does not show. The script adds the Testing section from the verifier's saved report (the `[PASS]`/`[FAIL]`/`[SKIP]`/`[TIMEOUT]` lines, secrets redacted), a browser line when a browser report exists (labelled as exploratory, not an automated test), and the closing `[Test Recording to be added]` line. You cannot add other sections.
+**Description bullets**: 2 to 5 lines on stdin, each what changed and why it matters to a reviewer, from the implementer's report and `git diff --stat <baseline>`. No file lists, no implementation diary, nothing the diff does not show. The script adds the Testing section from the verifier's saved report (the `[PASS]`/`[FAIL]`/`[SKIP]`/`[TIMEOUT]` lines, secrets redacted), a browser line when a browser report exists (labelled as exploratory, not an automated test), and the closing `[Test Recording to be added]` line when there is a recording to attach (or the repository never chose; see **Test recording**). You cannot add other sections.
 
 ```
-<pr-handoff> publish --status DONE --title "<title>" --baseline <baseline> --untracked-at-baseline <blob|none> <<'BULLETS'
+<pr-handoff> publish --status DONE --ticket <KEY> --title "<ticket title>" --baseline <baseline> --untracked-at-baseline <blob|none> <<'BULLETS'
 - <change 1 and why it matters>
 - <change 2>
 BULLETS
@@ -50,7 +57,7 @@ Read the result by exit code:
 
 | Exit | Lines | Do |
 |---|---|---|
-| 0 | `handoff=DONE`, `pr_url=`, `pr_status=DRAFT` | Report the PR. |
+| 0 | `handoff=DONE`, `pr_url=`, `pr_status=DRAFT` | Report the PR. With `recording=due`, record the video now per [pr-recording.md](pr-recording.md). `recording=none`: say on the `Recording:` line that nothing was recorded and why. Never upload or commit a video. |
 | 0 | `pr=EXISTING`, `pr_status=READY FOR REVIEW` | Report the existing PR; it is left as it is. |
 | 1 | `publish=REFUSED`, `reason=` | Nothing was changed. Report the reason. If it is "changed after the last verification", run step 7 again (it counts as a fix round) and publish once more; otherwise do not work around it. |
 | 3 | `publish=SETUP_NEEDED` | Nothing was committed. Report the `gh` instruction; publish again when the developer says it is fixed. |

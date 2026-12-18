@@ -10,9 +10,13 @@
 #   pr-handoff.sh set-base BRANCH        save BRANCH (must exist on the remote) as the PR
 #                                        target of this repository
 #   pr-handoff.sh reset                  forget the saved target (asked again next ticket)
+#   pr-handoff.sh set-recording on|off|ask
+#                                        save whether this repository's PRs get a browser
+#                                        test recording (ask: forget, asked again next ticket)
 #   pr-handoff.sh identity               host, owner/repo and remote this checkout publishes to
 #   pr-handoff.sh publish --status DONE --title TEXT --baseline SHA
-#                [--untracked-at-baseline BLOB|none] [--recreate] < DESCRIPTION_BULLETS
+#                [--untracked-at-baseline BLOB|none] [--ticket KEY] [--recreate] < DESCRIPTION_BULLETS
+#                                        title "KEY: TEXT" with --ticket (PHI-88: Fix ...);
 #                                        verify the evidence, commit only the ticket's files,
 #                                        push the feature branch, create or reuse ONE draft
 #                                        PR and confirm it on GitHub. Safe to re-run: every
@@ -25,7 +29,9 @@
 # arbitrary commands. Settings live in the repository's local git config (shared by all
 # its linked worktrees, never committed): ticket-dev.prBase, ticket-dev.prRepo
 # (HOST/OWNER/REPO the base was chosen for), optional ticket-dev.prRemote (default
-# origin), ticket-dev.prHost (a GitHub Enterprise host) and ticket-dev.prPublish=off.
+# origin), ticket-dev.prHost (a GitHub Enterprise host), ticket-dev.prPublish=off and
+# ticket-dev.prRecording=on|off (unset: ask). With it on, publish says when the recording
+# stage is due (pr-recording.sh); a video is never uploaded by the workflow.
 # Publication state: <checkout git dir>/ticket-dev-pr (never tokens).
 # Exit: 0 ok / published, 1 refused before any change, 2 usage, 3 setup needed
 # (gh missing or not authenticated, target not chosen), 4 partly published (see state).
@@ -41,7 +47,7 @@ NL='
 '
 
 die() { echo "pr-handoff: $*" >&2; exit 2; }
-usage() { sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-2}"; }
+usage() { sed -n '2,38p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-2}"; }
 
 CMD=${1:-}
 [ -n "$CMD" ] || usage
@@ -51,6 +57,7 @@ case "$CMD" in -h | --help | help) usage 0 ;; esac
 SUMMARY=0
 STATUS=""
 TITLE=""
+TICKET=""
 BASELINE=""
 UNTRACKED=none
 RECREATE=0
@@ -60,6 +67,7 @@ while [ $# -gt 0 ]; do
 	--summary) SUMMARY=1 ;;
 	--status) STATUS=${2:-}; shift ;;
 	--title) TITLE=${2:-}; shift ;;
+	--ticket) TICKET=${2:-}; shift ;;
 	--baseline) BASELINE=${2:-}; shift ;;
 	--untracked-at-baseline) UNTRACKED=${2:-none}; shift ;;
 	--recreate) RECREATE=1 ;;
@@ -136,6 +144,11 @@ st_set() { # key value: rewrite the state file atomically
 	{ grep -v "^$1=" "$STATE" 2>/dev/null; echo "$1=$2"; } >"$_t" && mv -f "$_t" "$STATE"
 }
 
+# Test recording for this repository's PRs: on, off or unset (never asked yet).
+rec_setting() {
+	case "$(g config --get ticket-dev.prRecording 2>/dev/null)" in on) echo on ;; off) echo off ;; *) echo unset ;; esac
+}
+
 valid_base() {
 	git check-ref-format --branch "$1" >/dev/null 2>&1 || return 1
 	case "$1" in -* | ticket/*) return 1 ;; esac
@@ -157,7 +170,7 @@ status)
 	saved_repo=$(g config --get ticket-dev.prRepo 2>/dev/null || true)
 	if [ "$pub" = off ]; then line="publish=off (git config ticket-dev.prPublish)"
 	elif identify; then
-		line="publish=on repo=$(repo_id) target=${base:-unset}"
+		line="publish=on repo=$(repo_id) target=${base:-unset} recording=$(rec_setting)"
 		[ -z "$base" ] || [ "$saved_repo" = "$(repo_id)" ] || line="$line (saved for ${saved_repo:-another repository}: ask again)"
 	else line="publish=unavailable ($WHY)"; fi
 	if [ -f "$STATE" ]; then
@@ -180,6 +193,7 @@ setup)
 	echo "remote=$REMOTE"
 	ghs=$(gh_state)
 	echo "gh=$ghs"
+	echo "recording=$(rec_setting)"
 	if ! ls_remote; then
 		echo "setup=unavailable"
 		echo "reason=cannot list branches of remote '$REMOTE' (offline, no access, or credentials needed); nothing was saved"
@@ -234,9 +248,24 @@ reset)
 	echo "reset: the next /ticket-dev in this repository asks for the PR target branch again"
 	;;
 
+set-recording)
+	case "$ARG" in
+	on | off)
+		g config --local ticket-dev.prRecording "$ARG" || die "cannot write local git config"
+		if [ "$ARG" = on ]; then echo "saved: draft PRs of this repository get a browser test recording to attach (local git config ticket-dev.prRecording; change with: pr-handoff.sh set-recording on|off|ask)"
+		else echo "saved: no test recording for this repository's draft PRs (change with: pr-handoff.sh set-recording on|off|ask)"; fi
+		;;
+	ask)
+		g config --local --unset ticket-dev.prRecording 2>/dev/null
+		echo "reset: the next /ticket-dev in this repository asks about test recordings again"
+		;;
+	*) die "set-recording needs on, off or ask" ;;
+	esac
+	;;
+
 publish) ;; # below
 
-*) die "unknown command '$CMD' (status, setup, set-base, reset, identity, publish)" ;;
+*) die "unknown command '$CMD' (status, setup, set-base, reset, set-recording, identity, publish)" ;;
 esac
 [ "$CMD" = publish ] || exit 0
 
@@ -292,6 +321,7 @@ ghs=$(gh_state)
 }
 
 TMPD=$(bash "$SCRIPT_DIR/ticket-env.sh" "$TOP" 2>/dev/null | sed -n 's/^tmp=//p')
+REC=$(rec_setting)
 TITLE_F="$STATE.title"
 BODY_F="$STATE.body"
 HEAD_SHA=$(g rev-parse HEAD)
@@ -306,17 +336,32 @@ else
 
 	# Title: one concise line describing the change.
 	TITLE=$(printf '%s' "$TITLE" | tr '\n\t' '  ' | sed -E 's/  +/ /g; s/^ +//; s/ +$//')
+	# Ticket key from the tracker (PHI-88): the title becomes "KEY: TEXT". A key already
+	# written at the start of --title is not repeated.
+	if [ -n "$TICKET" ]; then
+		printf '%s\n' "$TICKET" | grep -Eqx '[A-Z][A-Z0-9]{0,9}-[0-9]{1,7}' ||
+			refuse "--ticket '$TICKET' is not a ticket key like PHI-88 (uppercase project key, dash, number)"
+		TITLE=$(printf '%s' "$TITLE" | awk -v k="$TICKET" '{
+			t = $0; u = toupper(t); n = length(k)
+			if (substr(u, 1, n + 2) == "[" k "]") t = substr(t, n + 3)
+			else if (substr(u, 1, n) == k && substr(t, n + 1, 1) ~ /[ :-]/) t = substr(t, n + 1)
+			sub(/^[ :-]+/, "", t); print t }')
+	fi
 	[ "${#TITLE}" -ge 8 ] && [ "${#TITLE}" -le 72 ] || refuse "--title must be 8-72 characters on one line (got ${#TITLE})"
 	case "$(lower "$TITLE" | sed -E 's/[.!]+$//')" in
 	fix | 'fix bug' | 'bug fix' | bugfix | fixes | update | updates | changes | change | misc | wip | ticket | improvements | refactor)
 		refuse "--title '$TITLE' is too generic: say what changed" ;;
 	esac
+	[ -z "$TICKET" ] || TITLE="$TICKET: $TITLE"
 
 	# Description: 1-6 bullets from stdin (the orchestrator's summary of the diff).
 	[ -t 0 ] && refuse "pass the description bullets on stdin"
 	desc=$(sed -E 's/^[[:space:]]*(-|\*|•|[0-9]+[.)])[[:space:]]+//; s/[[:space:]]+$//' | grep -v '^[[:space:]]*$' || true)
 	n=$(printf '%s' "$desc" | grep -c . | tr -d ' ')
 	[ "$n" -ge 1 ] && [ "$n" -le 6 ] || refuse "the description needs 1-6 bullet lines on stdin (got $n); 2-5 is best"
+	# GitHub drops <placeholder> text as HTML: wrap it in backticks (outside code spans).
+	desc=$(printf '%s\n' "$desc" | awk -F '`' -v OFS='`' '{ for (i = 1; i <= NF; i += 2) $i = gensub_lt($i); print }
+		function gensub_lt(t,   out, m) { out = ""; while (match(t, /<\/?[A-Za-z][^<>`]*>/)) { out = out substr(t, 1, RSTART - 1) "`" substr(t, RSTART, RLENGTH) "`"; t = substr(t, RSTART + RLENGTH) } return out t }')
 	printf '%s\n' "$desc" | grep -q '^#' && refuse "description bullets must not contain headings; the PR has exactly two sections"
 	[ -z "$(printf '%s\n' "$desc" | awk 'length($0) > 300')" ] || refuse "keep each description bullet under 300 characters"
 
@@ -436,13 +481,16 @@ EOF
 		printf '\n## Testing\n\n'
 		printf '%s\n' "$tests" | sed 's/^/- /'
 		[ -z "$BROWSER" ] || printf -- '- Browser verification (exploratory, not an automated test) — %s\n' "$BROWSER"
-		printf '\n[Test Recording to be added]\n'
+		# The drop target for the recording: kept when one will be made (recording on and the
+		# browser probe passed) and when the repository was never asked.
+		if { [ "$REC" = on ] && [ "${BROWSER%%,*}" = PASS ]; } || [ "$REC" = unset ]; then printf '\n[Test Recording to be added]\n'; fi
 	} >"$BODY_F.tmp" && mv -f "$BODY_F.tmp" "$BODY_F" && chmod 600 "$BODY_F"
 	if bash "$SCRIPT_DIR/scan-secrets.sh" "$BODY_F" 2>/dev/null | grep '^FOUND' | grep -vqE '^FOUND (email address|ip address) '; then
 		unstage "$@"
 		refuse "the PR description looks like it contains credentials; nothing was committed"
 	fi
 	printf '%s\n' "$TITLE" >"$TITLE_F" && chmod 600 "$TITLE_F"
+	if [ "$REC" = on ] && [ "${BROWSER%%,*}" = PASS ]; then st_set recording due; else st_set recording none; fi
 
 	# Commit with the repository's own hooks and signing settings.
 	msg="$STATE.msg"
@@ -543,6 +591,11 @@ if [ "$v_draft" = true ]; then out pr_status DRAFT; else out pr_status "READY FO
 st_set status published
 st_set last_error ""
 out verify "SUCCESS (confirmed on GitHub)"
+if [ "$REC" = on ] && [ "$(st_get recording)" = due ]; then
+	out recording "due (pr-recording.sh start --pr $num; references/pr-recording.md)"
+elif [ "$REC" = on ]; then
+	out recording "none (no passing browser verification for this ticket: nothing to record)"
+fi
 out handoff DONE
 bench published
 exit 0
