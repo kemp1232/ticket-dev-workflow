@@ -1,7 +1,7 @@
 ---
 name: ticket-dev
-description: Take a development ticket from description to a verified change in the current repository. Explores the code, rates complexity and risk, routes implementation to a haiku, sonnet or opus subagent, runs the repository's own checks, optionally verifies UI changes in a browser and gets a Codex cross-model review, reports with evidence, and publishes a verified ticket as one draft GitHub PR from its own feature branch. Usage /ticket-dev <ticket> [@path ...] [--plan-only] [--model <alias>] [--worktree] [--base <branch>] [--here] [--no-pr] [--gpt] [--browser|--no-browser] [--codex-review|--no-codex-review]
-argument-hint: "<ticket> [@path ...] [--plan-only] [--model haiku|sonnet|opus] [--worktree] [--base <branch>] [--here] [--no-pr] [--gpt] [--browser|--no-browser] [--codex-review|--no-codex-review]"
+description: Take a development ticket from description to a verified change in the current repository. Explores the code, rates complexity and risk, routes implementation to a haiku, sonnet or opus subagent, runs the repository's own checks, optionally verifies UI changes in a browser and gets a Codex cross-model review, reports with evidence, and publishes a verified ticket as one draft GitHub PR from its own feature branch. Usage /ticket-dev <ticket> [@path ...] [--plan-only] [--model <alias>] [--worktree] [--base <branch>] [--here] [--no-pr] [--gpt] [--browser|--no-browser] [--record] [--codex-review|--no-codex-review]
+argument-hint: "<ticket> [@path ...] [--plan-only] [--model haiku|sonnet|opus] [--worktree] [--base <branch>] [--here] [--no-pr] [--gpt] [--browser|--no-browser] [--record] [--codex-review|--no-codex-review]"
 disable-model-invocation: true
 allowed-tools:
   - Bash(bash ${CLAUDE_SKILL_DIR}/scripts/*)
@@ -63,6 +63,7 @@ When the developer answers or says `proceed`, run `<ticket-worktree> claim --ses
 - `--model <alias>`: developer override for the implementation model; pass it to route.sh.
 - `--gpt`: the developer wants a GPT review package; pass `--gpt` to route.sh.
 - `--browser` / `--no-browser`: force or skip browser verification for this ticket (step 7).
+- `--record`: save a private MP4 of this ticket's browser verification, if that stage runs (step 7).
 - `--codex-review` / `--no-codex-review`: request or decline the Codex cross-model review; pass it to route.sh.
 - `--worktree`, `--base <branch>`, `--here`, `--no-pr`: where the ticket runs and whether it is published; see **Draft PR** and **Checkout** above.
 - `@path` tokens are starting hints, not the full scope. The remaining text is the ticket.
@@ -144,6 +145,7 @@ Routing: complexity C, risk R -> route (model, effort E | default): reason. Esca
 Changes: file - what changed (from git diff --stat <baseline>)
 Checks: verbatim [PASS]/[FAIL]/[SKIP]/[TIMEOUT] lines; not run: name - why
 Browser verification: PASS | FAIL | INCOMPLETE | SKIP - mode (auto | required) and detect's reason; tool; journeys run/passed/failed (validate-report); E2E line; artifacts dir
+Browser recording: (only when on) SAVED - <local mp4 path> | UNSUPPORTED | FAILED - reason (`recording stop` output; never in the PR)
 Runtime: preflight's `runtime:` status and any WARN that affected a stage that ran | PASS
 Execution isolation: mode standard | strict; sandbox observed | not observed | not configured; blocked operations: none | command - refused path/host - setting that would allow it
 Independent review: not required | Claude: N findings, M fixed, rest under Risks | unavailable

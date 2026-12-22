@@ -389,6 +389,11 @@ else
 		else
 			BROWSER="Skipped"
 		fi
+		# An optional recording never matters here; a required one is evidence like any other.
+		if [ "$br_decision" = run ]; then
+			rs=$(cd "$TOP" && bash "$SCRIPT_DIR/browser-check.sh" recording status 2>/dev/null </dev/null)
+			case "$rs" in *recording_missing=yes*) refuse "BROWSER_RECORDING=required but the verification recording is $(printf '%s\n' "$rs" | sed -n 's/^recording_status=//p'): $(printf '%s\n' "$rs" | sed -n 's/^recording_reason=//p')" ;; esac
+		fi
 	fi
 
 	# The ticket's own files, against the baseline of THIS checkout.
@@ -410,7 +415,7 @@ else
 		why=""
 		bash "$SCRIPT_DIR/guard.sh" implement --edit "$p" >/dev/null 2>&1 || why="credential or secret file"
 		case "$p" in
-		*.log | logs/* | */logs/* | *.sqlite | *.sqlite3 | *.db | *.jsonl | *.har | *.trace.zip | *.webm | \
+		*.log | logs/* | */logs/* | *.sqlite | *.sqlite3 | *.db | *.jsonl | *.har | *.trace.zip | *.webm | *.mp4 | \
 			playwright-report/* | */playwright-report/* | test-results/* | */test-results/* | .playwright-cli/* | \
 			.claude/settings.local.json | */.claude/settings.local.json | .claude/worktrees/* | .claude/ticket-dev/*.local* | \
 			.DS_Store | */.DS_Store | *.swp | *.bak-* | coverage/* | */coverage/*) why=${why:-"log, database, local setting or generated artifact"} ;;

@@ -1,0 +1,58 @@
+# Offline checks only: no secrets, no model calls, no GitHub writes, no browser installs.
+# Live tests (tests/live.sh, TICKET_DEV_LIVE=1) are run by a maintainer, never here.
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  # Only a superseded pull-request run is cancelled; every commit on main is checked.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  offline:
+    name: Offline checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Shell syntax
+        run: |
+          count=0
+          failed=0
+          while IFS= read -r -d '' script; do
+            count=$((count + 1))
+            bash -n "$script" || { echo "::error file=$script::bash -n failed"; failed=1; }
+          done < <(git ls-files -z -- '*.sh')
+          echo "$count tracked shell scripts checked"
+          [ "$count" -gt 0 ] && [ "$failed" -eq 0 ]
+
+      - name: Workflow syntax (actionlint)
+        env:
+          VERSION: 1.7.12
+          SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          archive="$RUNNER_TEMP/actionlint.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" \
+            "https://github.com/rhysd/actionlint/releases/download/v${VERSION}/actionlint_${VERSION}_linux_amd64.tar.gz"
+          echo "$SHA256  $archive" | sha256sum --check --quiet
+          tar -xzf "$archive" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint" -color
+
+      - name: Offline test suite
+        run: bash tests/run.sh

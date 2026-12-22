@@ -64,8 +64,8 @@ MIN_EFFORT=2.1.292
 # offline suite). A newer version is not rejected: it is WARN (untested) while the
 # capabilities below are still checked one by one. Empty: never tested with the real
 # tool (stubs only). Raise a value only after the matching live test passed.
-TESTED_CLAUDE_CODE=2.1.314
-TESTED_CODEX=0.164.0
+TESTED_CLAUDE_CODE=2.1.354
+TESTED_CODEX=0.179.0
 TESTED_PLAYWRIGHT_CLI=0.1.23
 TESTED_NODE=26.6.0
 TESTED_GIT=2.43.0
@@ -297,12 +297,12 @@ if [ "$RUNTIME" -eq 1 ]; then
 		addver codex "${xv:-unknown}"
 		set -- $(ver_status "$xv" "$TESTED_CODEX")
 		st=$1; shift
-		rh="--commit --ephemeral --ignore-user-config --output-last-message (summary: not probed)"
+		rh="--commit --sandbox --ephemeral --ignore-user-config --output-last-message (summary: not probed)"
 		[ "$SUMMARY" -eq 1 ] || rh="$("$cxbin" exec review --help 2>&1 </dev/null)
 $("$cxbin" exec --help 2>&1 </dev/null)"
 		if ! printf '%s' "$rh" | grep -q -- '--commit'; then res WARN codex "$*; 'codex exec review --commit' missing: review is INCOMPLETE and nothing is sent"; CX_LABEL=UNAVAILABLE
 		else
-			miss=$(has_opts "$rh" --ephemeral --ignore-user-config --output-last-message)
+			miss=$(has_opts "$rh" --sandbox --ephemeral --ignore-user-config --output-last-message)
 			login=yes
 			[ "$SUMMARY" -eq 1 ] || { "$cxbin" login status >/dev/null 2>&1 </dev/null || login=no; }
 			if [ "$login" = no ]; then res WARN codex "$*; not logged in (codex login yourself): reviews SKIP"; CX_LABEL=UNAVAILABLE
@@ -358,6 +358,16 @@ $("$cxbin" exec --help 2>&1 </dev/null)"
 			bb=$(tv browser_binary)
 			if [ "$bb" = "not found" ]; then res WARN browser_binary "Google Chrome not found (playwright-cli opens it by default): install it, or run 'playwright-cli install-browser chrome' yourself"
 			else res PASS browser_binary "$bb"; fi
+			# Optional MP4 of the verification run. --help does not reveal MP4 support, so
+			# browser-check.sh decides by version and checks the file it gets.
+			RMODE=$(printf '%s\n' "$BCONF" | sed -n 's/^BROWSER_RECORDING=//p')
+			if [ "${RMODE:-off}" != off ]; then
+				mp4=$(tv mp4_recording)
+				[ "$SUMMARY" -eq 1 ] || printf '%s\n' "$h" | grep -Eq '^[[:space:]]+video-stop( |$)' || mp4="no (no video-start/video-stop commands)"
+				if [ "$mp4" = yes ]; then res PASS recording "native MP4 available (BROWSER_RECORDING=$RMODE)"
+				elif [ "$RMODE" = required ]; then res "$sev" recording "BROWSER_RECORDING=required but MP4 is unavailable: ${mp4#no }"
+				else res WARN recording "MP4 unavailable, verification runs without it: ${mp4#no }"; fi
+			fi
 		fi
 	fi
 

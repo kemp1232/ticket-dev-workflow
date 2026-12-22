@@ -2,11 +2,15 @@
 # browser-check.sh - deterministic support for /ticket-dev browser verification.
 #
 #   browser-check.sh config [--summary]          resolved browser.conf settings
-#   browser-check.sh detect --baseline SHA [--untracked-at-baseline BLOB|none] [--override on|off]
+#   browser-check.sh detect --baseline SHA [--untracked-at-baseline BLOB|none] [--override on|off] [--record]
 #                                                should this ticket get browser verification?
+#                                                (--record: also save an MP4 of it, this ticket only)
 #   browser-check.sh env                         URL, tools, artifact dir, commands to use
 #   browser-check.sh tools                       read-only: playwright-cli, Node.js and browser binary found
 #   browser-check.sh server start|status|stop    the project-defined dev server for this ticket
+#   browser-check.sh recording start|stop|status the optional private MP4 of the verification run
+#                                                (BROWSER_RECORDING; not the PR recording). stop is
+#                                                idempotent and says SAVED only for a real MP4 file
 #   browser-check.sh url-allowed URL             exit 0 if the URL may be opened
 #   browser-check.sh validate-report FILE [--required]
 #                                                reject reports that claim more than they show
@@ -38,13 +42,16 @@ SKILL_DIR=$(dirname "$SCRIPT_DIR")
 # playwright-cli 0.1.x declares Node 18+, but the playwright-core it bundles (1.65)
 # declares Node 20+ in its package.json engines; the stricter one applies.
 MIN_NODE_MAJOR=20
+# First playwright-cli whose video-start writes MP4. Older ones accept a .mp4 name, exit 0
+# and write WebM into it, and --help is the same in both, so only the version tells.
+MIN_MP4_PCLI=0.1.26
 
 die() { echo "browser-check.sh: $*" >&2; exit 2; }
 
 CMD=${1:-}
-[ -n "$CMD" ] || { sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+[ -n "$CMD" ] || { sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 shift
-case "$CMD" in -h | --help) sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;; esac
+case "$CMD" in -h | --help) sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;; esac
 
 SUB=""
 ARG=""
@@ -53,6 +60,7 @@ BASE=""
 REC=none
 OVERRIDE=""
 REQUIRED_FLAG=0
+RECORD_FLAG=0
 PROJECT_DIR=""
 INIT_MODE=auto
 DRY=0
@@ -67,9 +75,10 @@ while [ $# -gt 0 ]; do
 	--untracked-at-baseline) REC=${2:-none}; shift ;;
 	--override) OVERRIDE=${2:-}; shift ;;
 	--required) REQUIRED_FLAG=1 ;;
+	--record) RECORD_FLAG=1 ;;
 	--project-dir) PROJECT_DIR=${2:-}; shift ;;
 	-*) die "unknown option $1" ;;
-	*) if [ -z "$SUB" ] && [ "$CMD" = server ]; then SUB=$1; else ARG=$1; fi ;;
+	*) case "$CMD:$SUB" in server: | recording:) SUB=$1 ;; *) ARG=$1 ;; esac ;;
 	esac
 	shift
 done
@@ -89,6 +98,7 @@ BROWSER_FRONTEND_PATHS=''
 BROWSER_E2E_COMMAND=''
 BROWSER_ALLOW_CHROME=no
 BROWSER_BLOCK_OTHER_ORIGINS=yes
+BROWSER_RECORDING=off
 FW_NEXT=""
 FW_ROUTES=""
 SOURCES=""
@@ -106,6 +116,8 @@ load_conf() { # KEY=value; leading/trailing blanks trimmed, inner spaces kept, n
 		case "$_key" in
 		BROWSER_VERIFICATION)
 			case "$_val" in off | auto | required) BROWSER_VERIFICATION=$_val ;; *) warn "ignored invalid BROWSER_VERIFICATION=$_val in $1" ;; esac ;;
+		BROWSER_RECORDING)
+			case "$_val" in off | on | required) BROWSER_RECORDING=$_val ;; *) warn "ignored invalid BROWSER_RECORDING=$_val in $1 (off, on or required)" ;; esac ;;
 		BROWSER_READY_TIMEOUT)
 			case "$_val" in '' | *[!0-9]*) warn "ignored invalid BROWSER_READY_TIMEOUT=$_val in $1" ;; *) BROWSER_READY_TIMEOUT=$_val ;; esac ;;
 		BROWSER_DESKTOP_VIEWPORT | BROWSER_MOBILE_VIEWPORT)
@@ -133,6 +145,7 @@ URL=$(subst "$BROWSER_BASE_URL")
 DEV_CMD=$(subst "$BROWSER_DEV_COMMAND")
 # Pages the browser reached outside the allowed hosts in this ticket (nav-check).
 NAVLOG="$ART/navigation-violations.log"
+SESSION="td-$(printf '%s' "${KEY:-ticket}" | tr -c 'A-Za-z0-9-' '-' | cut -c1-40)"
 
 # ------------------------------------------------------------------ url policy
 url_host() { # scheme://[user@]host[:port][/...] -> host (lowercase, no brackets)
@@ -241,6 +254,79 @@ NODE_SETUP="Node.js $MIN_NODE_MAJOR+ (playwright-cli's bundled playwright-core r
 PCLI_SETUP="npm install -g @playwright/cli@latest (needs $NODE_SETUP)"
 CHROME_SETUP="install Google Chrome, or run 'playwright-cli install-browser chrome' yourself"
 
+# ------------------------------------------------------------------ verification recording (MP4)
+# One private video per run, in this checkout's artifact dir; the run before it is kept
+# as verification.prev.mp4 and nothing older. Never part of the browser verdict.
+RECDIR="$ART/recordings"
+RECFILE="$RECDIR/verification.mp4"
+RECSTATE="$RECDIR/recording.state"
+rec_mode() { # off | on | required: what detect decided for this ticket, else browser.conf
+	_m=$(sed -n 's/^artifact_recording=//p' "$ART/detect.state" 2>/dev/null | head -n 1)
+	case "$_m" in off | on | required) echo "$_m" ;; *) echo "$BROWSER_RECORDING" ;; esac
+}
+mp4_unsupported() { # after discover_tools: exit 0 and print why when MP4 cannot be recorded
+	if [ -z "$PCLI" ]; then echo "playwright-cli is not installed"; return 0; fi
+	if [ "$NODE_OK" != yes ]; then echo "playwright-cli needs $NODE_SETUP"; return 0; fi
+	# An unparseable version is tried: rec_stop checks what was really written.
+	case "$PCLI_VER" in [0-9]*.[0-9]*.[0-9]*) ;; *) return 1 ;; esac
+	printf '%s %s\n' "$PCLI_VER" "$MIN_MP4_PCLI" | awk '{ split($1, a, /[.-]/); split($2, b, /[.-]/)
+		for (i = 1; i <= 3; i++) { if (a[i] + 0 > b[i] + 0) exit 0; if (a[i] + 0 < b[i] + 0) exit 1 } }' && return 1
+	echo "playwright-cli $PCLI_VER cannot write MP4 (needs $MIN_MP4_PCLI+; upgrade it yourself: npm install -g @playwright/cli@latest)"
+}
+is_mp4() { # nonempty, starts with an ftyp box and has its index (moov); no video tools needed
+	[ -s "$1" ] && [ "$(head -c 8 "$1" | tail -c 4 | tr -d '\000')" = ftyp ] && LC_ALL=C grep -aq moov "$1"
+}
+rec_set() { (umask 077 && printf 'status=%s\nreason=%s\n' "$1" "${2:-}" >"$RECSTATE"); }
+rec_rotate() { # a new run never inherits the previous run's video or status
+	if grep -qx 'status=RECORDING' "$RECSTATE" 2>/dev/null; then discover_tools; rec_stop; fi # left open by an interrupted run
+	rm -f "$RECSTATE"
+	[ ! -f "$RECFILE" ] || mv -f "$RECFILE" "$RECDIR/verification.prev.mp4"
+}
+rec_cli() { # playwright-cli in this ticket's session, bounded; sets REC_WHY on failure
+	_tb=""
+	for _t in timeout gtimeout; do command -v "$_t" >/dev/null 2>&1 && { _tb="$_t 60"; break; }; done
+	_out=$($_tb "$PCLI" "-s=$SESSION" "$@" 2>&1 </dev/null)
+	_rc=$?
+	[ "$_rc" -ne 0 ] || printf '%s\n' "$_out" | grep -q '^### Error' || return 0
+	REC_WHY=$(printf '%s\n' "$_out" | grep -iE 'error:|not open|not supported' | head -n 1 | cut -c1-200)
+	REC_WHY="playwright-cli $1 failed (exit $_rc)${REC_WHY:+: $REC_WHY}"
+	return 1
+}
+rec_stop() { # finalize an open recording; does nothing when none is open
+	[ "$(sed -n 's/^status=//p' "$RECSTATE" 2>/dev/null)" = RECORDING ] || return 0
+	REC_WHY=""
+	rec_cli video-stop
+	if is_mp4 "$RECFILE"; then
+		chmod 600 "$RECFILE"
+		rec_set SAVED
+	elif [ -s "$RECFILE" ]; then
+		rm -f "$RECFILE" # this run's own output, misleadingly named .mp4
+		rec_set UNSUPPORTED "playwright-cli ${PCLI_VER:-(version unknown)} did not write a complete MP4 file"
+	else
+		rec_set FAILED "${REC_WHY:-no video was written (was the browser closed before recording stop?)}"
+	fi
+}
+rec_show() { # status lines, always checked against the file itself
+	_m=$(rec_mode)
+	_s=$(sed -n 's/^status=//p' "$RECSTATE" 2>/dev/null)
+	_w=$(sed -n 's/^reason=//p' "$RECSTATE" 2>/dev/null)
+	if [ "$_m" = off ]; then _s=DISABLED; _w="BROWSER_RECORDING=off, or no browser stage for this ticket"; fi
+	case "$_s" in
+	SAVED) is_mp4 "$RECFILE" || { _s=FAILED; _w="the saved file is gone or no longer a valid MP4"; } ;;
+	RECORDING) [ "${1:-}" = live ] || { _s=FAILED; _w="not finalized (browser-check.sh recording stop)"; } ;;
+	'') _s=FAILED; _w="recording was never started" ;;
+	esac
+	echo "recording_mode=$_m"
+	echo "recording_status=$_s"
+	[ -z "$_w" ] || echo "recording_reason=$_w"
+	[ "$_s" != SAVED ] || { echo "recording_format=MP4"; echo "recording_path=$RECFILE"; }
+	if [ "$_m" = required ] && [ "$_s" != SAVED ] && [ "$_s" != RECORDING ]; then
+		echo "recording_missing=yes (BROWSER_RECORDING=required: not a clean DONE, and publication is refused)"
+	fi
+	case "$_s" in UNSUPPORTED) return 3 ;; FAILED) return 4 ;; esac
+	return 0
+}
+
 # ------------------------------------------------------------------ change detection
 is_test_path() {
 	case "/$1" in
@@ -289,7 +375,7 @@ web_frameworks() { # prints frameworks found in package.json files (depth <= 3)
 case "$CMD" in
 config)
 	if [ "$SUMMARY" -eq 1 ]; then
-		echo "browser: BROWSER_VERIFICATION=$BROWSER_VERIFICATION url=$URL dev_command=${DEV_CMD:-none} (sources: ${SOURCES:-defaults})${WARNINGS:+ warnings: $WARNINGS}"
+		echo "browser: BROWSER_VERIFICATION=$BROWSER_VERIFICATION url=$URL dev_command=${DEV_CMD:-none}$([ "$BROWSER_RECORDING" = off ] || echo " recording=$BROWSER_RECORDING") (sources: ${SOURCES:-defaults})${WARNINGS:+ warnings: $WARNINGS}"
 		exit 0
 	fi
 	echo "sources=${SOURCES:-none (built-in defaults)}"
@@ -300,6 +386,7 @@ config)
 	echo "ready_timeout=$BROWSER_READY_TIMEOUT"
 	echo "viewports=desktop $BROWSER_DESKTOP_VIEWPORT, mobile $BROWSER_MOBILE_VIEWPORT"
 	echo "frontend_paths=${BROWSER_FRONTEND_PATHS:-none}"
+	echo "BROWSER_RECORDING=$BROWSER_RECORDING"
 	echo "warnings=$WARNINGS"
 	;;
 
@@ -323,6 +410,7 @@ detect)
 	[ -f "$ART/report.md" ] && mv -f "$ART/report.md" "$ART/report.md.prev" 2>/dev/null
 	# Nor can an earlier run's video be offered for this ticket's PR.
 	[ -f "$ART/recording.webm" ] && mv -f "$ART/recording.webm" "$ART/recording.webm.prev" 2>/dev/null
+	rec_rotate
 	fe=""
 	n=0
 	total=0
@@ -376,8 +464,12 @@ detect)
 	decision=skip
 	[ "$mode" = required ] && decision=run
 	[ "$mode" = auto ] && [ -n "$fw" ] && [ "$n" -gt 0 ] && decision=run
+	rmode=$BROWSER_RECORDING
+	[ "$RECORD_FLAG" -eq 1 ] && [ "$rmode" = off ] && rmode=on
+	[ "$decision" = run ] || rmode=off
+	echo "artifact_recording=$rmode"
 	mkdir -p "$ART" 2>/dev/null
-	printf 'decision=%s\nrequired=%s\nmode=%s\nts=%s\n' "$decision" "$required" "$mode" "$(date +%s)" >"$ART/detect.state" 2>/dev/null
+	printf 'decision=%s\nrequired=%s\nmode=%s\nts=%s\nartifact_recording=%s\n' "$decision" "$required" "$mode" "$(date +%s)" "$rmode" >"$ART/detect.state" 2>/dev/null
 	bash "$SCRIPT_DIR/benchmark.sh" event browser_detect "decision=$decision" "mode=$mode" "required=$required" \
 		"frontend_files=$n" "changed_files=$total" --dir "$ROOT" >/dev/null 2>&1 </dev/null
 	;;
@@ -397,7 +489,7 @@ env)
 	# Exploratory: Playwright CLI (agent-driven, headless by default).
 	discover_tools
 	pcli=$PCLI
-	session="td-$(printf '%s' "${KEY:-ticket}" | tr -c 'A-Za-z0-9-' '-' | cut -c1-40)"
+	session=$SESSION
 	if [ -n "$pcli" ] && [ "$NODE_OK" != yes ]; then
 		# An environment problem, not an application defect: report it, never upgrade Node.
 		echo "exploratory=unavailable"
@@ -425,6 +517,11 @@ env)
 		else
 			echo "recording=off"
 		fi
+		# The private MP4 of this run (BROWSER_RECORDING): independent of the PR recording above.
+		rmode=$(rec_mode)
+		if [ "$rmode" = off ]; then echo "artifact_recording=off"
+		elif why=$(mp4_unsupported); then echo "artifact_recording=$rmode, UNSUPPORTED: $why"
+		else echo "artifact_recording=$rmode (run 'browser-check.sh recording start' once the browser is open, 'recording stop' before close)"; fi
 		if [ -n "$CHROME" ]; then echo "browser_binary=$CHROME"
 		else echo "browser_binary=not found (playwright-cli opens Google Chrome by default; if 'open' fails to launch a browser: $CHROME_SETUP; that is an environment problem, report INCOMPLETE)"; fi
 	else
@@ -468,6 +565,7 @@ tools)
 	*) echo "node_ok=no (Node.js not found; playwright-cli needs $NODE_SETUP)" ;;
 	esac
 	echo "browser_binary=${CHROME:-not found}"
+	if why=$(mp4_unsupported); then echo "mp4_recording=no ($why)"; else echo "mp4_recording=yes"; fi
 	[ -n "$PCLI" ] && [ "$NODE_OK" = yes ] || exit 3
 	;;
 
@@ -533,6 +631,30 @@ server)
 		;;
 	*) die "server needs start, status or stop" ;;
 	esac
+	;;
+
+recording)
+	case "$SUB" in
+	start)
+		[ "$(rec_mode)" != off ] || { rec_show; exit 0; }
+		discover_tools
+		(umask 077 && mkdir -p "$RECDIR") && chmod 700 "$RECDIR" || die "cannot create $RECDIR"
+		rec_rotate
+		REC_WHY=""
+		if why=$(mp4_unsupported); then rec_set UNSUPPORTED "$why"
+		elif rec_cli video-start "$RECFILE" --size "$BROWSER_DESKTOP_VIEWPORT"; then rec_set RECORDING
+		else rec_set FAILED "$REC_WHY"; fi
+		rec_show live
+		;;
+	stop)
+		discover_tools
+		rec_stop
+		rec_show
+		;;
+	status) rec_show live ;;
+	*) die "recording needs start, stop or status" ;;
+	esac
+	exit
 	;;
 
 chrome-allowed)
@@ -624,6 +746,15 @@ url-allowed)
 save-report)
 	mkdir -p "$ART" 2>/dev/null
 	cat >"$ART/report.md"
+	if [ "$(rec_mode)" != off ]; then
+		# Written from the checked file, never from the agent's own words.
+		{
+			echo
+			echo "Recording:"
+			rec_show | sed -n -e 's/^recording_status=/  Status: /p' -e 's/^recording_format=/  Format: /p' \
+				-e 's/^recording_path=/  Path: /p' -e 's/^recording_reason=/  Reason: /p'
+		} >>"$ART/report.md"
+	fi
 	echo "saved: $ART/report.md"
 	set -- validate-report "$ART/report.md"
 	[ "$REQUIRED_FLAG" -eq 1 ] && set -- "$@" --required
@@ -689,6 +820,8 @@ validate-report)
 	echo "claimed=${claimed:-none}"
 	echo "effective=$effective"
 	echo "journeys=$nj passed=$np failed=$nf not_run=$no"
+	# Reported beside the verdict and never part of it (pr-handoff.sh enforces "required").
+	[ "$(rec_mode)" = off ] || rec_show
 	# Seconds since this ticket's detect (benchmark only; empty when unknown).
 	dur=""
 	dts=$(sed -n 's/^ts=//p' "$ART/detect.state" 2>/dev/null)
@@ -703,6 +836,6 @@ validate-report)
 	echo "report: valid"
 	;;
 
-*) die "unknown command '$CMD' (config, detect, env, tools, server, url-allowed, validate-report, save-report, init, nav-check, nav-violations, chrome-allowed)" ;;
+*) die "unknown command '$CMD' (config, detect, env, tools, server, recording, url-allowed, validate-report, save-report, init, nav-check, nav-violations, chrome-allowed)" ;;
 esac
 exit 0

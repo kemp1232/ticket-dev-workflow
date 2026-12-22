@@ -10,7 +10,10 @@
 #                               mobile resize, screenshot; a click to another host is
 #                               refused by the browser, and a server-side redirect to
 #                               another host is caught by the PostToolUse hook (local
-#                               addresses only: 127.0.0.1 -> 127.0.0.2).
+#                               addresses only: 127.0.0.1 -> 127.0.0.2). Also records a
+#                               private MP4 (needs playwright-cli 0.1.26+; on older ones it
+#                               checks that UNSUPPORTED is reported). Another version than
+#                               the installed one: TICKET_DEV_PLAYWRIGHT_CLI=/path/to/it.
 #   TICKET_DEV_LIVE_SANDBOX=1   OS-enforced isolation: a headless `claude -p` session with
 #                               examples/project-config/sandbox.settings.json must be unable
 #                               to write to your home directory, and isolation-check.sh run
@@ -59,6 +62,9 @@ else
 	printf '%s\n' "$out" | sed 's/^/    /'
 	case "$code" in 0 | 1) pass ;; *) fail "codex review did not complete (exit $code)" ;; esac
 	assert_contains "$out" "Scope: ticket changes only - 2 file(s)"
+	hdr=$(grep -E '^(approval|sandbox):' "$(printf '%s\n' "$out" | sed -n 's/^Raw output: .*(log: \(.*\))$/\1/p')" | head -n 2)
+	echo "  codex session: $(printf '%s' "$hdr" | tr '\n' ' ')"
+	assert_contains "$hdr" "sandbox: read-only" "the session itself reports a read-only sandbox"
 	assert_not_contains "$out" "notes.txt" "pre-existing file not in scope"
 	assert_eq "$(bash "$SCRIPTS/ticket-env.sh" --fingerprint "$R")" "$fp" "repository unchanged"
 	[ "$code" -eq 1 ] && assert_contains "$out" "src/stats.js" "the seeded bug is in the reviewed file"
@@ -66,9 +72,10 @@ fi
 
 # ---------------------------------------------------------------- browser
 describe "live: real headless browser interaction through playwright-cli"
+LPW=${TICKET_DEV_PLAYWRIGHT_CLI:-playwright-cli}
 if [ "${TICKET_DEV_LIVE_BROWSER:-}" != 1 ]; then
 	not_run "browser (set TICKET_DEV_LIVE_BROWSER=1)"
-elif ! command -v playwright-cli >/dev/null 2>&1 || ! command -v node >/dev/null 2>&1; then
+elif ! command -v "$LPW" >/dev/null 2>&1 || ! command -v node >/dev/null 2>&1; then
 	fail "TICKET_DEV_LIVE_BROWSER=1 but playwright-cli or node is missing (npm install -g @playwright/cli@latest)"
 else
 	W="$TEST_TMP/web-live"
@@ -82,6 +89,7 @@ const page = `<!doctype html><meta name=viewport content="width=device-width">
 <script>let n=0;const c=document.getElementById('c')</script>`;
 http.createServer((q, s) => {
   if (q.url === '/go') { s.statusCode = 302; s.setHeader('location', 'http://127.0.0.2:' + process.env.OTHER_PORT + '/'); return s.end(); }
+  if (q.url === '/v.mp4') { s.setHeader('content-type', 'video/mp4'); return s.end(require('fs').readFileSync('v.mp4')); }
   s.setHeader('content-type', 'text/html'); s.end(page + '<a id=out href="http://127.0.0.2:' + process.env.OTHER_PORT + '/">other</a>');
 }).listen(process.env.PORT, '127.0.0.1');
 EOF
@@ -99,7 +107,14 @@ EOF
 	PWOPEN=$(kv exploratory_open "$env_out")
 	out=$(bc server start)
 	assert_contains "$out" "server: started"
-	$PWOPEN "http://127.0.0.1:$TICKET_DEV_PORT/" >/dev/null
+	echo "  playwright-cli $("$LPW" --version 2>/dev/null | head -n 1)"
+	base=$(git -C "$W" rev-parse HEAD)
+	printf '<p>x</p>\n' >"$W/index.html"
+	assert_contains "$(bc detect --baseline "$base" --record)" "artifact_recording=on" "--record for this ticket"
+	rm -f "$W/index.html"
+	$PWOPEN >/dev/null
+	rec=$(kv recording_status "$(bc recording start)")
+	$PW goto "http://127.0.0.1:$TICKET_DEV_PORT/" >/dev/null
 	$PW snapshot --filename="$ART/live-before.yml" >/dev/null
 	assert_contains "$(cat "$ART/live-before.yml" 2>/dev/null)" "Count: 0" "initial state observed"
 	ref=$(grep -o 'button "Add one" \[ref=[a-z0-9]*\]' "$ART/live-before.yml" | sed 's/.*ref=\([a-z0-9]*\).*/\1/')
@@ -110,6 +125,25 @@ EOF
 	$PW resize 390 844 >/dev/null
 	$PW screenshot --filename="$ART/live-mobile.png" >/dev/null
 	assert_file "$ART/live-mobile.png" "mobile screenshot"
+	out=$(bc recording stop)
+	printf '%s\n' "$out" | sed 's/^/    /'
+	if [ "$rec" = UNSUPPORTED ]; then
+		assert_contains "$(bc tools)" "mp4_recording=no" "unsupported version named"
+		assert_no_file "$ART/recordings/verification.mp4"
+	else
+		assert_eq "$rec" "RECORDING" "recording started"
+		assert_eq "$(kv recording_status "$out")" "SAVED" "recording saved"
+		# Chrome itself must be able to decode it (the frame follows the page's real viewport).
+		cp "$ART/recordings/verification.mp4" "$W/v.mp4"
+		meta=$($PW eval "async () => { const v = document.createElement('video'); v.src = '/v.mp4'; await new Promise((ok, no) => { v.onloadedmetadata = ok; v.onerror = () => no(new Error('not playable')); }); return 'video ' + v.videoWidth + 'x' + v.videoHeight + ' ' + (v.duration > 1 ? 'plays' : 'empty') }" 2>&1)
+		assert_contains "$meta" " plays" "the MP4 is playable"
+		rm -f "$W/v.mp4"
+		# A browser closed without recording stop: reported, never claimed.
+		bc recording start >/dev/null
+		$PW close >/dev/null
+		assert_eq "$(kv recording_status "$(bc recording stop)")" "FAILED" "closed before stop"
+		$PWOPEN "http://127.0.0.1:$TICKET_DEV_PORT/" >/dev/null
+	fi
 	# Console, network and exit statuses as the verifier uses them (real playwright-cli).
 	$PW eval "console.error('ticket-dev live probe'), 1" >/dev/null 2>&1
 	out=$($PW console error 2>&1)
@@ -137,7 +171,7 @@ EOF
 	kill "$OTHER_PID" 2>/dev/null
 	$PW close >/dev/null 2>&1
 	sess=$(printf '%s' "$PW" | sed -n 's/.*-s=\([^ ]*\).*/\1/p')
-	playwright-cli list 2>/dev/null | grep -q -- "$sess.*open" && fail "browser session still open after close" || pass
+	"$LPW" list 2>/dev/null | grep -q -- "$sess.*open" && fail "browser session still open after close" || pass
 	bc server stop >/dev/null
 	assert_contains "$(bc server status 2>&1)" "down" "the ticket's dev server is gone after stop"
 	assert_eq "$(git -C "$W" status --porcelain)" "?? .claude/" "no artifacts in the repository"

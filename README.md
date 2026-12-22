@@ -49,6 +49,7 @@ This is developer tooling, not an application template. It is technology-agnosti
 - [Benchmarking your runs](#benchmarking-your-runs)
 - [Developer feedback](#developer-feedback)
 - [Safety](#safety)
+- [Runtime compatibility](#runtime-compatibility)
 - [Execution isolation](#execution-isolation)
 - [Usage and cost](#usage-and-cost)
 - [Testing](#testing)
@@ -58,7 +59,7 @@ This is developer tooling, not an application template. It is technology-agnosti
 
 ## Quick start
 
-Requirements: Claude Code (live-tested with v2.1.301; the worktree flags were checked against v2.1.314), bash, git. For draft PRs: the GitHub CLI (`gh`), signed in by you. No OpenAI key, no extra services, no `sudo`. `jq` is used when present but not required. Check what you have with `isolation-check.sh --runtime` (see [Runtime compatibility](#runtime-compatibility)).
+Requirements: Claude Code (live-tested with v2.1.354; the worktree flags were checked against v2.1.314), bash, git. For draft PRs: the GitHub CLI (`gh`), signed in by you. No OpenAI key, no extra services, no `sudo`. `jq` is used when present but not required. Check what you have with `isolation-check.sh --runtime` (see [Runtime compatibility](#runtime-compatibility)).
 
 Optional, only for the optional features (the workflow never installs them):
 
@@ -66,7 +67,7 @@ Optional, only for the optional features (the workflow never installs them):
 |---|---|
 | Parallel tickets | nothing extra (`claude --worktree` is built in); `tmux` only for `--tmux` |
 | Browser verification | a dev server command for your app; `playwright-cli` (`npm install -g @playwright/cli@latest`, **Node.js 20+**: its bundled playwright-core requires it, although the CLI itself declares 18+), plus Google Chrome, which it opens by default (or `playwright-cli install-browser chrome`); tested with 0.1.23. Or Claude in Chrome (`claude --chrome`); `@playwright/test` only for existing E2E suites |
-| Codex review | Codex CLI (`npm install -g @openai/codex`, tested with 0.164) and `codex login` (ChatGPT sign-in is enough) |
+| Codex review | Codex CLI (`npm install -g @openai/codex`, tested with 0.179.0) and `codex login` (ChatGPT sign-in is enough) |
 
 ```bash
 git clone <this repo> ticket-dev-workflow
@@ -223,7 +224,7 @@ Only files listed in the manifest are removed. Files you modified since installi
 
 ```
 /ticket-dev <ticket text> [@path ...] [--plan-only] [--model haiku|sonnet|opus] [--gpt]
-            [--browser|--no-browser] [--codex-review|--no-codex-review]
+            [--browser|--no-browser] [--record] [--codex-review|--no-codex-review]
             [--worktree] [--base <branch>] [--here] [--no-pr]
 ```
 
@@ -234,6 +235,7 @@ Only files listed in the manifest are removed. Files you modified since installi
 | `--model <alias>` | Forces the implementation model. If it is below the computed route for a high-risk ticket, the report says so. |
 | `--gpt` | Prepares a GPT review package even if one was not suggested. |
 | `--browser` / `--no-browser` | Forces (and requires) or skips browser verification for this ticket. |
+| `--record` | Keeps a private MP4 of this ticket's browser verification, if that stage runs ([details](#recording-a-verification-run-optional-mp4)). |
 | `--codex-review` / `--no-codex-review` | Requests a Codex CLI review for this ticket, or declines the project's configured one. |
 | `--no-pr` | No feature branch, commit, push or draft PR for this ticket ([Draft pull requests](#draft-pull-requests)). |
 | `--base <branch>` | With draft PRs: this ticket's PR target (the saved one is unchanged). Without: the worktree's base. |
@@ -653,6 +655,30 @@ Artifacts: ~/code/shop/.git/ticket-dev/shop-1234/browser
 Limitations: logged-out state only (no test account configured)
 ```
 
+### Recording a verification run (optional MP4)
+
+`BROWSER_RECORDING` in the project's `browser.conf` keeps a private MP4 of each browser verification run. It uses Playwright CLI's own recorder, with no `ffmpeg` and no extra model call.
+
+| `BROWSER_RECORDING` | Behavior |
+|---|---|
+| `off` (default) | Nothing is recorded. |
+| `on` | Records when the browser stage runs. A missing recording is reported and never changes the result. |
+| `required` | As `on`, but without a saved recording the ticket ends PARTIAL and `pr-handoff.sh publish` refuses. |
+| per ticket | `/ticket-dev --record <ticket>` turns it on once, if the browser stage runs for that ticket. |
+
+```bash
+echo 'BROWSER_RECORDING=on' >> .claude/ticket-dev/browser.conf      # in a project that ran browser-check.sh init
+bash ~/.claude/skills/ticket-dev/scripts/browser-check.sh tools              # mp4_recording=yes|no (why)
+bash ~/.claude/skills/ticket-dev/scripts/browser-check.sh recording status   # in the ticket's checkout: status and path
+```
+
+- **Needs Playwright CLI 0.1.26 or newer**, the first release that writes MP4 (AV1 video, Chromium only). Older versions accept a `.mp4` name, exit 0 and write WebM into it, so the version is checked first and the finished file after. On an older version the status is `UNSUPPORTED` and verification runs without a recording.
+- **Status:** `SAVED`, `DISABLED`, `UNSUPPORTED` or `FAILED`, always separate from the browser verdict. `SAVED` means the file exists, is not empty and is a complete MP4 container.
+- **Where:** `.git/ticket-dev/<checkout>/browser/recordings/verification.mp4`, readable only by you. Each worktree has its own. The previous run is kept as `verification.prev.mp4` and nothing older; `ticket-worktree.sh clean` removes both with the worktree.
+- **Private:** never uploaded, never committed (publication refuses any `.mp4` a ticket adds, as it already did for `.webm`), and the PR never mentions its path. It shows whatever the pages showed, so look before you share it.
+- **Interrupted runs:** the orchestrator finalizes a recording the verifier left open. If the browser was closed or crashed first, Playwright discards the video and the status is `FAILED`.
+- **Not the PR recording.** [`set-recording`](#test-recording-chosen-once-per-repository) makes a separate, annotated `.webm` after publication, for you to attach to the PR. Neither setting turns the other on.
+
 **Security:** only `localhost`, `127.0.0.1`, `::1`, `*.localhost` and hosts you add to `BROWSER_ALLOWED_HOSTS` can be opened. Three layers enforce this:
 
 | Layer | Stops | Verified |
@@ -688,7 +714,7 @@ CODEX_REVIEW_ROUTES=complex      # or standard,complex
 
 Because reviewed code is sent to OpenAI, this key is honored only in a project's own config. A value in the installed or shared `routing.conf` is ignored with a warning. `codex-review.sh` itself also refuses to send anything without `--consent requested` (your `--codex-review`) or `--consent configured`, which it verifies against the project config.
 
-**Exactly the ticket's changes:** `codex review --uncommitted` would include your pre-existing edits and untracked files, and `--base` would include the whole branch. `codex-review.sh` therefore builds a commit whose parent is the preflight baseline and whose tree is the baseline plus the ticket's changes, including new and deleted files. Untracked files that existed before preflight are left out. It builds this in a *temporary* index, so your index, files, stash and refs are untouched, and runs `codex exec review --commit <sha>` with `sandbox_mode="read-only"`, `--ephemeral` and `--ignore-user-config` (your `~/.codex/config.toml`, and with it your MCP servers, are not loaded; your login is). It fingerprints the repository before and after. A pre-existing untracked file that the ticket edited cannot be attributed, so it is reported as a scope gap and not sent.
+**Exactly the ticket's changes:** `codex review --uncommitted` would include your pre-existing edits and untracked files, and `--base` would include the whole branch. `codex-review.sh` therefore builds a commit whose parent is the preflight baseline and whose tree is the baseline plus the ticket's changes, including new and deleted files. Untracked files that existed before preflight are left out. It builds this in a *temporary* index, so your index, files, stash and refs are untouched, and runs `codex exec --sandbox read-only review --commit <sha>` with `--ephemeral` and `--ignore-user-config` (your `~/.codex/config.toml`, and with it your MCP servers, are not loaded; your login is). It fingerprints the repository before and after. A pre-existing untracked file that the ticket edited cannot be attributed, so it is reported as a scope gap and not sent.
 
 **One reviewer, bounded:** `--codex-review` > project opt-in > the Claude `/code-review` pass (`REVIEW_ROUTES`) > none. If Codex is selected but unavailable, the Claude review runs only if `REVIEW_ROUTES` would have selected it anyway, and is labeled as Claude's review. Codex runs at most once per ticket. VERIFIED correctness findings go to the implementer within the shared two-round fix limit. VERIFIED security, data-integrity and architecture findings stop for you.
 
@@ -921,14 +947,14 @@ Sample output (a Linux machine with browser verification on and no Codex):
 ```text
 Runtime compatibility (offline; nothing installed or changed):
 
-Claude Code: 2.1.341
+Claude Code: 2.1.360
 Codex CLI: none
 Playwright CLI: 0.1.23
 Node.js: 26.6.0
 Git: 2.43.0
 GitHub CLI: 2.45.0
 
-WARN    claude_code: 2.1.341 (newer than tested 2.1.314: untested, capabilities checked separately)
+WARN    claude_code: 2.1.360 (newer than tested 2.1.354: untested, capabilities checked separately)
 PASS    agents: 4 ticket-dev agents: frontmatter, tools, model aliases and guard hooks valid (...)
 PASS    config: routing.conf and browser.conf values and model aliases valid
 PASS    guard: offline self-test: blocks push, gh, edits by read-only agents, installs, external URLs; allows tests
@@ -954,22 +980,32 @@ runtime=WARN
 | `SKIP` | the feature is not configured here (browser off, Codex not opted in, PR publication off or not a GitHub repository) |
 
 How it decides, without a model and without network:
-- **Capabilities, not version numbers.** Each tool's `--help` is checked for the options the scripts use: `codex exec review --commit` (and the read-only options), `gh pr create --draft --body-file` and `gh pr list --json --jq`, `git worktree add --no-track`, `playwright-cli open --config` and `snapshot --filename`. A newer version is never rejected for being newer; it is `WARN` until someone tests it, and its capabilities are still checked.
+- **Capabilities, not version numbers.** Each tool's `--help` is checked for the options the scripts use: `codex exec review --commit` (and the read-only options), `gh pr create --draft --body-file` and `gh pr list --json --jq`, `git worktree add --no-track`, `playwright-cli open --config` and `snapshot --filename`. MP4 recording is the exception: `--help` is the same with and without it, so with `BROWSER_RECORDING` on, a `recording:` line checks for 0.1.26 or newer. A newer version is never rejected for being newer; it is `WARN` until someone tests it, and its capabilities are still checked.
 - **Agents.** The definitions Claude Code will load (project, then user, then beside the skill) must have a name, description and explicit tools list; the explorer, verifier and browser verifier no edit tools; every agent a `PreToolUse` hook that runs `guard.sh` in its own mode for each tool it guards (the browser verifier also its `PostToolUse` navigation hook); no `permissionMode` that bypasses approvals; a guard script where the hook will look for it. Unknown model aliases are `WARN`.
 - **Guard self-test.** Eight offline hook calls (JSON on stdin, as Claude Code sends them) must be blocked or allowed as expected. Run `tests/test_guard.sh` for the full set; Claude Code's own `/status` and `/doctor` complement this, they do not replace it.
 - **GitHub authentication** is not checked offline (it needs the network); `pr-handoff.sh` checks it before committing, and `--online` checks it now.
 - **Preflight** prints a one-line summary (`runtime: PASS|WARN|BLOCKED claude_code=... codex=... playwright_cli=...`) without the `--help` probes or the guard self-test, and records the status and versions (never paths) on the benchmark run. On `BLOCKED` the ticket stops before editing anything.
 
-**Versions.** "Tested" means the workflow was actually exercised with that version, as listed; anything else is reported as untested, not as unsupported.
+**Versions.** Four different things, never mixed: the *minimum* a feature needs, the version *tested* here, the *latest stable release* when someone last looked, and anything *not yet verified*. "Tested" means the workflow was actually exercised with that version, as listed; anything else is reported as untested, not as unsupported.
 
 | Tool | Minimum | Tested with (how) | Newer |
 |---|---|---|---|
-| Claude Code | none enforced; 2.1.292 for `EFFORT_ROUTING=on`, 2.1.314 for `ISOLATION=strict` | 2.1.314 (live sessions on 2.1.301, worktree flags on 2.1.314). 2.1.341: offline suite, version and `--help` checks only, no live `/ticket-dev` run | `WARN`, capabilities checked |
-| Codex CLI | a version with `codex exec review --commit` | 0.164 (live review, `tests/live.sh`); offline suite with a stub | `WARN` |
-| Playwright CLI | `open --config`, `snapshot --filename`, network `allowedOrigins` in the config | 0.1.23 (live browser test; options re-checked against 0.1.23's `--help`). No visible-only locator option exists in 0.1.23, so none is used | `WARN` |
+| Claude Code | none enforced; 2.1.292 for `EFFORT_ROUTING=on`, 2.1.314 for `ISOLATION=strict` | 2.1.354 (live `/ticket-dev` sessions via `TICKET_DEV_LIVE=1 tests/smoke.sh`: plan-only, HIGH-risk approval gate, LOW implementation; worktree flags checked against 2.1.314's `--help`) | `WARN`, capabilities checked |
+| Codex CLI | a version with `codex exec review --commit` and `exec --sandbox` | 0.179.0 (live review, `tests/live.sh`); offline suite with a stub | `WARN` |
+| Playwright CLI | `open --config`, `snapshot --filename`, network `allowedOrigins` in the config; 0.1.26 for MP4 recording | 0.1.23 (live browser test). Visible-only matching (`locateOnlyVisible`) exists from 0.1.24 as an opt-in; it is not used, because journeys act on snapshot refs | `WARN` |
 | Node.js | 20 (playwright-core 1.65's `engines`), only for browser verification | 26.6.0 (local test server, offline suite) | `WARN` |
 | Git | `worktree add --no-track` | 2.43.0 (offline suite, real Git) | `WARN` |
 | GitHub CLI | `pr create --draft --body-file`, `pr list --json --jq` | 2.45.0 (options checked against its `--help`; publication tests use a stub `gh`, never real GitHub) | `WARN` |
+
+Latest stable releases, checked on 2026-12-22:
+
+| Tool | Latest stable | Verified here | Not yet verified |
+|---|---|---|---|
+| Claude Code | 2.1.354 | 2.1.354, as above | session resumption and `ISOLATION=strict` on 2.1.354 (offline tests only) |
+| Codex CLI | 0.179.0 | 0.179.0: a live review found the seeded bug, stayed in the ticket's scope and left the repository unchanged; an invalid `--sandbox` value is rejected, and a missing login stops the run | an attempted write being blocked by the read-only sandbox |
+| Playwright CLI | 0.1.27 | 0.1.27, from a temporary copy: the live browser test, including a saved and playable MP4 | the full `/ticket-dev` browser stage on 0.1.27. The tested version stays the installed one, 0.1.23 |
+
+CI does not verify any of this. It runs the offline suite with stubs, and has no Claude Code, Codex or browser session.
 
 When you upgrade a tool, run `--runtime`; to promote a new version to "tested", run the matching opt-in live test (`tests/smoke.sh` with `TICKET_DEV_LIVE=1`, or `tests/live.sh`) and then update the `TESTED_*` values at the top of the runtime section in `isolation-check.sh`. Nothing is installed or upgraded for you.
 
@@ -1130,7 +1166,24 @@ What it does **not** do is claim savings. Whether the light route on Haiku is ch
 bash tests/run.sh                    # offline: ~2,000 assertions, temp dirs and a temp HOME only
 TICKET_DEV_LIVE=1 bash tests/smoke.sh   # also runs real /ticket-dev sessions (uses Claude usage)
 TICKET_DEV_LIVE_CODEX=1 bash tests/live.sh   # real Codex review of a synthetic repo (ChatGPT plan usage)
+TICKET_DEV_LIVE_BROWSER=1 bash tests/live.sh # real headless browser and MP4 recording (local only, no model)
 ```
+
+### Continuous integration
+
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on pull requests to `main`, on pushes to `main`, and by hand (**Actions > CI > Run workflow**). One Ubuntu job:
+
+| Check | Run it locally |
+|---|---|
+| Syntax of every tracked `*.sh` (parsed, never executed) | `git ls-files -z -- '*.sh' \| xargs -0 -n 1 bash -n` |
+| Workflow files, with a checksum-verified [actionlint](https://github.com/rhysd/actionlint) | `actionlint` |
+| The offline suite, including the guard, worktree and publication safety tests | `bash tests/run.sh` |
+
+The job has read-only access to the repository, uses no secrets, and pins its one action to a commit. It never calls a model, installs a browser, or writes to GitHub.
+
+**Live tests are not in CI.** They need your Claude or ChatGPT login, use your plan, or drive a real browser, and pull-request code must never get near those credentials. Run them yourself with the `TICKET_DEV_LIVE*` commands above before you raise a `TESTED_*` version.
+
+To block merges on a red run, make **Offline checks** a required status check in the branch settings. The workflow does not change repository settings.
 
 | Test file | Covers |
 |---|---|
@@ -1143,6 +1196,8 @@ TICKET_DEV_LIVE_CODEX=1 bash tests/live.sh   # real Codex review of a synthetic 
 | `test_worktree.sh` | Launcher with a stub `claude`: validation, name and branch conflicts, missing tools, refusal inside sessions, two concurrent workers isolated from each other and from the developer's work, per-worktree baselines, temp dirs, ports and logs, list/status/diff/resume, clean refusing dirty, untracked, ignored or locked worktrees, safe branch deletion |
 | `test_runtime.sh` | Stub `claude`, `codex`, `gh`, `playwright-cli` and `node`, real Git: versions detected and printed; tested, newer (WARN, never rejected) and unparseable versions; missing optional tools (SKIP when not configured, WARN or BLOCKED when needed); missing CLI options (Codex `--commit`, `gh --draft`, `playwright-cli open --config`); Node.js older than 20; Claude Code minimums for strict isolation and effort routing; invalid routing and browser config; agent definitions (missing hook, wrong guard mode, unguarded Bash, edit tools on read-only agents, no tools list, `bypassPermissions`, missing PostToolUse, unknown model, missing agents, missing guard, user-level and plugin layouts); a guard that allows everything is BLOCKED; no network without `--online`; preflight's runtime line and benchmark event; an interrupted worktree ticket resumed by a new process keeps its unpushed commit, branch, temp dir, port and claim |
 | `test_browser.sh` | Detection (frontend vs backend, docs, tests; API routes, server modules and migrations inside frontend folders; SvelteKit vs Express routes; non-web projects), off/auto/required and overrides, `init` that never overwrites (idempotent, web projects only unless `--force`, custom settings kept), a stale report moved aside and the decision recorded, Node.js 20+, missing browser binary and uninstalled dependencies reported as setup problems, blocked `playwright-cli` escape hatches, benchmark detection and journey fields, URL policy, the browser's origin filter config, Claude in Chrome opt-in, redirect violations (hook, guard stop, validator), separate ports/sessions/artifacts per worktree, tool discovery without installs, dev server unavailable, refused, crashed, timed out, reused and stopped, a simulated passing and failing journey against a real local server, report validation |
+| `test_verification_recording.sh` | Stub `playwright-cli` that behaves as the real 0.1.23 and 0.1.27 did: off by default; project and per-ticket opt-in; saved, failed, empty, truncated and misnamed WebM files; too-old and unknown versions; finalized after a failed journey and after an interruption; the verdict never changes; `required`; backend-only tickets; private file modes; separate files per worktree; nothing in the checkout; independent of the PR recording |
+| `test_ci.sh` | `ci.yml` triggers, read-only permissions, pinned actions, no secrets or live tests; its real steps run on fixtures: a failing test and a syntax error (also in a path with spaces) fail the job |
 | `test_effort.sh` | Effort off: identical output and no level requested; on: models and routes unchanged, per-route and per-agent levels, raised for uncertainty, concurrency and HIGH risk, never lowered by a `--model` override; invalid and inverted config; old Claude Code, `CLAUDE_CODE_EFFORT_LEVEL` and models without effort reported; the applied level recorded once per run and agent from mocked hook input, with and without `jq`; requested vs applied in the report; still one implementer |
 | `test_feedback.sh` | Linked, unlinked, unknown and foreign runs; invalid categories, severities, paths and notes (credentials, diffs, multi-line, too long); duplicates (also racing); update and delete; persistence across worktrees; 16 concurrent writers; counts per category and ticket; three-ticket recurrence, one-ticket repeats and unlinked records excluded; time window and repository grouping; policy files untouched; hints off by default and notes never shown; subagents cannot write feedback |
 | `test_isolation.sh` | Mocked platform: readiness reports configuration per file and precedence, never "active" without evidence; missing bubblewrap/socat; strict mode refuses unless observed and strictly configured (and version ≥ 2.1.314); the check writes nothing; temp dir in each checkout's git dir; other worktrees untouched; guard scratch paths cannot reach `.git/config` or escape with `..`; `[BLOCKED]` vs `[FAIL]` in run-check; the example settings stay strict |
@@ -1151,7 +1206,7 @@ TICKET_DEV_LIVE_CODEX=1 bash tests/live.sh   # real Codex review of a synthetic 
 | `test_benchmark.sh` | Runs recorded by preflight, route, run-check, browser-check and coverage-check; nothing stored in the repository or from the ticket text; file modes; done, blocked, cancelled, paused, resumed, plan-only, interrupted and superseded runs; duplicate events; concurrent writers from two worktrees; worktree handoff; disabled by env and by project config; unwritable state; usage import with and without `jq`; corrections; report statistics, grouping, time window, corrupted records and the observation threshold |
 | `test_coverage.sh` | Verdict checks: fully covered PASS; critical GAP, PARTIAL and MANUAL → INCOMPLETE; non-critical gaps stay PASS; FAIL, TIMEOUT, SKIP and NOT RUN kept apart; citations of checks that did not pass; never upgraded; malformed reports; save/validate outside the repository; config on/off never changes the route; contract, agents and report carry the assessment |
 | `smoke.sh` | Temporary sample app with uncommitted work: install, preflight, routing, honest verification, preservation, uninstall. With `TICKET_DEV_LIVE=1`: real plan-only, HIGH approval-gate and LOW implementation runs |
-| `live.sh` (not in `run.sh`) | Opt-in real integrations on synthetic repositories: `TICKET_DEV_LIVE_CODEX=1` (real Codex review), `TICKET_DEV_LIVE_BROWSER=1` (real headless browser via playwright-cli, including the origin filter and a real redirect caught by the hook), `TICKET_DEV_LIVE_SANDBOX=1` (OS-enforced: a sandboxed `claude -p` session cannot write to your home directory, and the readiness check observes the sandbox; Claude usage), `TICKET_DEV_LIVE_WORKTREE=1` (two concurrent `claude --worktree` sessions; Claude usage). Disabled parts print NOT RUN |
+| `live.sh` (not in `run.sh`) | Opt-in real integrations on synthetic repositories: `TICKET_DEV_LIVE_CODEX=1` (real Codex review), `TICKET_DEV_LIVE_BROWSER=1` (real headless browser via playwright-cli, including the origin filter, a real redirect caught by the hook, and an MP4 recording), `TICKET_DEV_LIVE_SANDBOX=1` (OS-enforced: a sandboxed `claude -p` session cannot write to your home directory, and the readiness check observes the sandbox; Claude usage), `TICKET_DEV_LIVE_WORKTREE=1` (two concurrent `claude --worktree` sessions; Claude usage). Disabled parts print NOT RUN |
 
 ## Troubleshooting
 
@@ -1171,6 +1226,7 @@ TICKET_DEV_LIVE_CODEX=1 bash tests/live.sh   # real Codex review of a synthetic 
 | Main checkout shows `?? .claude/worktrees/` | `echo '.claude/worktrees/' >> .git/info/exclude` |
 | `ticket-worktree clean` refuses | It lists the uncommitted, untracked or ignored files. Commit or move them, or pass `--discard-ignored` for disposable ignored files. A lock means a session is still open |
 | Browser verification always SKIP | `BROWSER_VERIFICATION` is `off` by default: run `browser-check.sh init` in the project, or pass `--browser` |
+| `recording_status=UNSUPPORTED` | Playwright CLI is older than 0.1.26: `npm install -g @playwright/cli@latest`, then `isolation-check.sh --runtime` |
 | Browser stage stops with "outside BROWSER_ALLOWED_HOSTS" | The app redirected the browser to another host (often an external login). Add the host only if it is a local service under your control; otherwise use a test account that stays local. The next ticket's `detect` starts a clean record |
 | `[BLOCKED]` checks, `Read-only file system`, `Operation not permitted` | The sandbox refused something. See [When something is blocked](#when-something-is-blocked); never rerun with the sandbox off |
 | Claude Code exits at start with the example settings | `failIfUnavailable` found no working sandbox: run `isolation-check.sh` (missing `socat`/`bubblewrap`, AppArmor, WSL1) |
@@ -1218,7 +1274,7 @@ TICKET_DEV_LIVE_CODEX=1 bash tests/live.sh   # real Codex review of a synthetic 
   - Authenticated flows need a test account you configure.
   - The Claude in Chrome path is untested here (no extension in the test environment).
 - **Codex review:**
-  - It depends on the Codex CLI's `exec review --commit` (verified with 0.164; older versions are reported as INCOMPLETE).
+  - It depends on the Codex CLI's `exec review --commit` (verified with 0.179.0; older versions are reported as INCOMPLETE).
   - Codex reads the repository from disk, so it sees your pre-existing edits in other files as context; only the reviewed diff is restricted.
   - Codex output is advice and is validated before use.
   - Gitignored files the ticket created are not reviewed.
@@ -1241,6 +1297,7 @@ ticket-dev-workflow/
 │   │                               ticket-env, ticket-worktree, browser-check, codex-review,
 │   │                               coverage-check, benchmark, isolation-check, pr-handoff
 │   └── agents/                     ticket-dev-explorer, -implementer, -verifier, -browser-verifier
+├── .github/workflows/ci.yml        offline checks on pull requests and main
 ├── scripts/                        install.sh, uninstall.sh
 ├── tests/                          offline suite + smoke test; live.sh for opt-in real integrations
 ├── examples/                       tickets.md, project-config/ (incl. sandbox.settings.json), sample-app/

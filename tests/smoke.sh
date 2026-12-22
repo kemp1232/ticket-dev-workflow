@@ -102,6 +102,16 @@ LOGS="$TEST_TMP/live"
 [ "${TICKET_DEV_LIVE_KEEP:-}" = "1" ] && LOGS="${TMPDIR:-/tmp}/ticket-dev-live-$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$LOGS"
 
+# A global install takes precedence over the sample app's project install, so the live
+# runs load that copy. It is outside the app, so live() allows reading it (the rule
+# matches nothing without a global install). Say so when it is not the repo's version.
+GLOBAL_SKILL="$HOME/.claude/skills/ticket-dev"
+if [ -d "$GLOBAL_SKILL" ]; then
+	echo "  note: the live runs use the global install, $GLOBAL_SKILL"
+	stale=$(diff -rq -x .install-manifest -x '*.bak*' "$REPO/.claude/skills/ticket-dev" "$GLOBAL_SKILL" || true)
+	[ -z "$stale" ] || printf '  note: it differs from this repo (update: bash scripts/install.sh --global):\n%s\n' "$stale"
+fi
+
 fresh_app() { # fresh sample app with the developer's pre-existing changes, workflow installed
 	rm -rf "$APP"
 	cp -R "$REPO/examples/sample-app" "$APP"
@@ -116,6 +126,7 @@ live() { # name prompt
 		--permission-mode acceptEdits --max-budget-usd "$BUDGET" --no-session-persistence \
 		--allowedTools "Bash(bash *)" "Bash(git *)" "Bash(npm *)" "Bash(node *)" "Bash(grep *)" "Bash(find *)" \
 		"Bash(ls *)" "Bash(cat *)" "Bash(head *)" "Bash(sed -n *)" "Bash(wc *)" \
+		"Read(/$GLOBAL_SKILL/**)" \
 		>"$LOGS/$1.jsonl" 2>"$LOGS/$1.err")
 	echo "  live run '$1': exit $?, transcript $LOGS/$1.jsonl"
 }

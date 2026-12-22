@@ -438,6 +438,46 @@ rm -f "$(tmp_of "$WT")/browser/report.md"
 out=$(bullets | publish "$WT" --title "Improve receipt page layout" 2>&1)
 assert_eq "$?" "0" "detect skipped the stage (backend-only): publishes"
 
+describe "verification MP4: optional never blocks, required must exist, and it stays out of the PR"
+new_ticket verification-mp4
+B="$(tmp_of "$WT")/browser"
+mkdir -p "$B/recordings" && printf 'x\n' >"$B/j1-after.yml"
+printf 'BROWSER VERIFICATION: PASS\n- Scenario: J1 open the receipt\n  Expected: total shown\n  Observed: total shown\n  Result: PASS\n  Evidence: %s/j1-after.yml\nConsole/navigation errors: none\nResponsive checks: n/a - text only\n' "$B" >"$B/report.md"
+vstate() { printf 'decision=run\nrequired=no\nmode=auto\nts=1\nartifact_recording=%s\n' "$1" >"$B/detect.state"; }
+printf 'status=FAILED\nreason=the browser is not open\n' >"$B/recordings/recording.state"
+vstate required
+out=$(bullets | publish "$WT" --title "Improve receipt totals layout" 2>&1)
+assert_eq "$?" "1" "required and missing"
+assert_contains "$out" "BROWSER_RECORDING=required but the verification recording is FAILED: the browser is not open"
+printf 'mp4\n' >"$WT/verification.mp4"
+vstate on
+out=$(bullets | publish "$WT" --title "Improve receipt totals layout" 2>&1)
+assert_eq "$?" "1" "an MP4 inside the checkout"
+assert_contains "$out" "verification.mp4 (log, database, local setting or generated artifact)"
+rm -f "$WT/verification.mp4"
+printf 'decision=run\nrequired=yes\nmode=required\nts=1\nartifact_recording=on\n' >"$B/detect.state"
+sed 's/^BROWSER VERIFICATION: PASS/BROWSER VERIFICATION: FAIL/; s/Result: PASS/Result: FAIL/' "$B/report.md" >"$B/r" && cp "$B/report.md" "$B/ok" && mv "$B/r" "$B/report.md"
+printf '\000\000\000\044ftypisom\000\000moov' >"$B/recordings/verification.mp4"
+printf 'status=SAVED\nreason=\n' >"$B/recordings/recording.state"
+out=$(bullets | publish "$WT" --title "Improve receipt totals layout" 2>&1)
+assert_eq "$?" "1" "a saved video never makes a failed verification publishable"
+assert_contains "$out" "browser verification is FAIL"
+mv "$B/ok" "$B/report.md"
+vstate required
+out=$(bullets | publish "$WT" --title "Improve receipt totals layout" 2>&1)
+assert_eq "$?" "0" "required and saved"
+n=$(kv pr "$out" | sed 's/^CREATED #//')
+assert_eq "$(tail -n 1 "$GH_STUB_DIR/body-$n")" "[Test Recording to be added]" "placeholder unchanged"
+assert_not_contains "$(cat "$GH_STUB_DIR/body-$n")" ".mp4" "no local path in the PR"
+assert_not_contains "$(git -C "$WT" show --name-only --format= HEAD)" ".mp4" "no video in the commit"
+new_ticket verification-mp4-optional
+B="$(tmp_of "$WT")/browser"
+mkdir -p "$B" && printf 'x\n' >"$B/j1-after.yml"
+printf 'BROWSER VERIFICATION: PASS\n- Scenario: J1 open the receipt\n  Expected: total shown\n  Observed: total shown\n  Result: PASS\n  Evidence: %s/j1-after.yml\nConsole/navigation errors: none\nResponsive checks: n/a - text only\n' "$B" >"$B/report.md"
+vstate on
+out=$(bullets | publish "$WT" --title "Improve receipt totals spacing" 2>&1)
+assert_eq "$?" "0" "optional and missing still publishes"
+
 describe "test recording: asked once per repository, saved in its local config"
 out=$(ph "$R" setup 2>&1)
 assert_contains "$out" "recording=unset" "never asked yet"

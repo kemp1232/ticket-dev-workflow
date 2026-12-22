@@ -25,7 +25,7 @@ case "$*" in
 	esac
 	exit 0 ;;
 esac
-[ "$1 $2" = "exec review" ] || { echo "stub: unexpected $*" >&2; exit 9; }
+[ "$1 $2 $3 $4" = "exec --sandbox read-only review" ] || { echo "stub: unexpected $*" >&2; exit 9; }
 printf '%s\n' "$@" >"$sd/argv"
 sha=""; out=""
 while [ $# -gt 0 ]; do case "$1" in --commit) sha=$2 ;; -o) out=$2 ;; esac; shift; done
@@ -99,9 +99,8 @@ assert_contains "$out" "Scope gaps: none"
 
 describe "read-only invocation through the supported review target"
 argv=$(cat "$SD/argv" | tr '\n' ' ')
-assert_contains "$argv" "exec review --commit "
-assert_contains "$argv" 'sandbox_mode="read-only"'
-assert_contains "$argv" 'approval_policy="never"'
+assert_contains "$argv" "exec --sandbox read-only review --commit " "read-only sandbox, set on exec (review itself rejects the option)"
+assert_not_contains " $argv " " -c " "no deprecated config override"
 assert_contains "$argv" "--ephemeral"
 assert_contains "$argv" "--ignore-user-config" "user MCP servers and profiles are not loaded"
 assert_not_contains "$argv" "--uncommitted" "never reviews the whole working tree"

@@ -15,7 +15,7 @@
 # (the developer's index, working tree, stash and refs are never touched; like
 # preflight's `git stash create`, it only adds unreferenced git objects) and runs
 #   codex exec review --commit <that commit>
-# with sandbox_mode="read-only". New files created by the ticket are included,
+# with --sandbox read-only. New files created by the ticket are included,
 # untracked files that existed before preflight are excluded, and anything that cannot
 # be attributed is reported as a scope gap. The repository is fingerprinted before and
 # after; any change makes the result INCOMPLETE.
@@ -157,8 +157,9 @@ OUT="$WORK/review.md"
 LOG="$WORK/codex.log"
 RAW="$OUT (log: $LOG)"
 before=$(bash "$SCRIPT_DIR/ticket-env.sh" --fingerprint "$ROOT")
-set -- "$CODEX" exec review --commit "$REVIEW_SHA" --title "$TITLE" \
-	-c 'sandbox_mode="read-only"' -c 'approval_policy="never"' --ephemeral -o "$OUT"
+# --sandbox belongs to `exec`, so it comes before `review`. No approval option: Codex fixes
+# approvals to "never" for reviews, and `codex -a never exec` would be silently ignored.
+set -- "$CODEX" exec --sandbox read-only review --commit "$REVIEW_SHA" --title "$TITLE" --ephemeral -o "$OUT"
 if [ "${TICKET_DEV_CODEX_USER_CONFIG:-}" = 1 ]; then
 	REVIEWER="$REVIEWER; user config.toml loaded (TICKET_DEV_CODEX_USER_CONFIG=1)"
 else

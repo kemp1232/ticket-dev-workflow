@@ -99,7 +99,7 @@ assert_eq "$(sed -n 's/^REVIEW_ROUTES=//p' "$SKILL/routing.conf")" "complex" "re
 
 describe "optional stages: off by default, bounded, one reviewer, detail in references"
 hint=$(field "$SK" argument-hint)
-for f in --browser --no-browser --codex-review --no-codex-review; do assert_contains "$hint" "$f" "argument-hint"; done
+for f in --browser --no-browser --record --codex-review --no-codex-review; do assert_contains "$hint" "$f" "argument-hint"; done
 assert_contains "$(cat "$SK")" "references/browser-verification.md" "browser reference linked"
 assert_contains "$(cat "$SK")" "references/codex-review.md" "codex reference linked"
 assert_contains "$(cat "$SK")" "at most one reviewer" "no stacked reviewers"

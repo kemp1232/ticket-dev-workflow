@@ -21,7 +21,7 @@ stub claude 'case "$1" in --version) echo "${STUB_CLAUDE_V:?} (Claude Code)" ;; 
 stub codex 'case "$*" in
 --version) echo "codex-cli ${STUB_CODEX_V:-0.174.0}" ;;
 "exec review --help") [ -n "${STUB_CODEX_OLD:-}" ] || echo "  --commit <SHA>"; echo "  --uncommitted" ;;
-"exec --help") echo "  -o, --output-last-message <FILE>"; echo "  --ephemeral"; echo "  --ignore-user-config"; echo "  -c, --config" ;;
+"exec --help") echo "  -o, --output-last-message <FILE>"; echo "  --ephemeral"; echo "  --ignore-user-config"; [ -n "${STUB_CODEX_NOSANDBOX:-}" ] || echo "  -s, --sandbox <SANDBOX_MODE>" ;;
 "login status") [ "${STUB_CODEX_LOGIN:-yes}" = yes ] && echo "Logged in using ChatGPT" || { echo "Not logged in"; exit 1; } ;;
 *) echo "unexpected" >&2; exit 9 ;;
 esac'
@@ -34,7 +34,7 @@ stub gh 'case "$*" in
 esac'
 stub playwright-cli 'case "$*" in
 --version) echo "${STUB_PW_V:-0.1.23}" ;;
---help) for c in open goto snapshot screenshot click fill console requests resize close; do echo "  $c [args]   x"; done ;;
+--help) for c in open goto snapshot screenshot click fill console requests resize close ${STUB_PW_NOVIDEO-video-start video-stop}; do echo "  $c [args]   x"; done ;;
 "open --help") [ -n "${STUB_PW_OLD:-}" ] || echo "  --config   path"; echo "  --headed" ;;
 "snapshot --help") echo "  --filename  save" ;;
 *) exit 0 ;;
@@ -100,10 +100,10 @@ assert_contains "$(line "$out" gh)" "not authenticated"
 assert_contains "$out" "GitHub PR handoff: UNAVAILABLE"
 
 describe "newer versions are WARN (untested), never rejected"
-out=$(STUB_CLAUDE_V=2.3.0 STUB_PW_V=0.2.5 STUB_GH_V=2.80.1 STUB_CODEX_V=0.174.0 rt)
+out=$(STUB_CLAUDE_V=2.3.0 STUB_PW_V=0.2.5 STUB_GH_V=2.80.1 STUB_CODEX_V=0.999.0 rt)
 assert_eq "$?" "0" "not BLOCKED"
 assert_contains "$(line "$out" claude_code)" "WARN    claude_code: 2.3.0 (newer than tested $TCC"
-assert_contains "$(line "$out" codex)" "WARN    codex: 0.174.0 (newer than tested $TCX"
+assert_contains "$(line "$out" codex)" "WARN    codex: 0.999.0 (newer than tested $TCX"
 assert_contains "$(line "$out" playwright_cli)" "WARN    playwright_cli: 0.2.5 (newer than tested"
 assert_contains "$(line "$out" gh)" "newer than tested 2.45.0"
 assert_contains "$out" "Claude Code: SUPPORTED (untested version)"
@@ -152,6 +152,34 @@ printf 'CODEX_REVIEW_ROUTES=complex\n' >"$R/.claude/ticket-dev/routing.conf"
 out=$(TICKET_DEV_CODEX_BIN="$BIN/none" PATH=/usr/bin:/bin rt)
 assert_contains "$(line "$out" codex)" "WARN    codex: configured (CODEX_REVIEW_ROUTES=complex) but not installed"
 rm -f "$R/.claude/ticket-dev/routing.conf"
+
+describe "MP4 recording: checked only when configured; --help cannot reveal it, the version does"
+rec() { printf 'BROWSER_VERIFICATION=%s\nBROWSER_RECORDING=%s\n' "$1" "$2" >"$R/.claude/ticket-dev/browser.conf"; }
+assert_eq "$(line "$(rt)" recording)" "" "no line while recording is off"
+rec auto on
+assert_contains "$(line "$(rt)" recording)" "WARN    recording: MP4 unavailable, verification runs without it: (playwright-cli 0.1.23 cannot write MP4"
+out=$(STUB_PW_V=0.1.27 rt)
+assert_contains "$(line "$out" recording)" "PASS    recording: native MP4 available"
+assert_contains "$(line "$out" playwright_cli)" "WARN    playwright_cli: 0.1.27 (newer than tested" "support is not the same as tested"
+assert_contains "$(line "$(STUB_PW_V=0.1.27 STUB_PW_NOVIDEO= rt)" recording)" "no video-start/video-stop commands"
+rec auto required
+out=$(rt)
+assert_eq "$?" "0" "required recording under auto: a backend ticket must still run"
+assert_contains "$(line "$out" recording)" "WARN    recording: BROWSER_RECORDING=required"
+rec required required
+out=$(rt)
+assert_eq "$?" "3" "both required"
+assert_contains "$(line "$out" recording)" "BLOCKED recording:"
+setbrowser auto
+
+describe "Codex without --sandbox cannot be told to stay read-only: reported"
+out=$(STUB_CODEX_NOSANDBOX=1 rt)
+assert_contains "$(line "$out" codex)" "WARN    codex:"
+assert_contains "$(line "$out" codex)" "not listed in help: --sandbox"
+
+describe "older versions than tested are WARN, compared numerically"
+assert_contains "$(line "$(STUB_PW_V=0.1.9 rt)" playwright_cli)" "0.1.9 (older than tested 0.1.23"
+assert_contains "$(line "$(STUB_GH_V=2.5.0 rt)" gh)" "2.5.0 (older than tested 2.45.0"
 
 describe "an unsupported Node.js version is a clear setup requirement"
 out=$(TICKET_DEV_NODE_BIN="$BIN/node-18" rt)
