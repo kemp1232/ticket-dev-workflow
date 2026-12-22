@@ -21,7 +21,8 @@
 #   pr-recording.sh save-report < REPORT store and validate the recording report
 #   pr-recording.sh validate             check the saved report against the PR and the video
 #   pr-recording.sh finish               end the stage: video present, report valid
-#   pr-recording.sh export               orchestrator only: copy the video to ~/Downloads
+#   pr-recording.sh export               orchestrator only: copy the video to ~/Downloads,
+#                                        compressed (up to 3 tries) when over GitHub's 10 MB
 #   pr-recording.sh active               exit 0 while the recording stage is open
 #
 # TARGET is a ref from the page snapshot (e12) or a unique CSS selector. The overlay is
@@ -29,7 +30,9 @@
 # screen as not part of the app. The video, state and report stay in the ticket's
 # private temp dir (browser-check.sh env: artifacts=). Nothing is uploaded.
 # Exit: 0 ok, 1 refused or invalid, 2 usage, 3 unavailable.
-# Env (tests): TICKET_DEV_DOWNLOADS (default ~/Downloads), TICKET_DEV_PLAYWRIGHT_CLI.
+# Env: TICKET_DEV_VIDEO_LIMIT_BYTES (default 10000000), TICKET_DEV_FFMPEG (default: ffmpeg
+# on PATH, else the one Playwright downloaded; never installed). Tests: TICKET_DEV_DOWNLOADS
+# (default ~/Downloads), TICKET_DEV_PLAYWRIGHT_CLI.
 # Bash 3.2 compatible.
 
 set -u
@@ -39,7 +42,7 @@ SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 VIDEO_SIZE=1440x900
 die() { echo "pr-recording: $*" >&2; exit 2; }
 refuse() { echo "recording=REFUSED"; echo "reason=$1"; exit 1; }
-usage() { sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-2}"; }
+usage() { sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-2}"; }
 
 CMD=${1:-}
 [ -n "$CMD" ] || usage
@@ -137,6 +140,27 @@ ov() { # function-body [target]: run overlay code in the page; prints only its r
 	fi
 	_r=$(printf '%s\n' "$_o" | sed -n '/^### Result/{n;p;}' | head -n 1 | sed 's/^"//; s/"$//')
 	echo "${_r:-done}"
+}
+
+# GitHub refuses PR attachments over 10 MB.
+LIMIT=${TICKET_DEV_VIDEO_LIMIT_BYTES:-10000000}
+case "$LIMIT" in '' | *[!0-9]*) LIMIT=10000000 ;; esac
+bytes() { wc -c <"$1" 2>/dev/null | tr -d ' '; }
+mb() { awk -v b="$1" 'BEGIN { printf "%.1f MB", b / 1000000 }'; }
+
+# An ffmpeg that can write VP9 webm: the developer's own, or the one Playwright downloaded
+# for its video recording (ms-playwright/ffmpeg-*/ffmpeg-linux|ffmpeg-mac). Never installed.
+find_ffmpeg() {
+	if [ -n "${TICKET_DEV_FFMPEG:-}" ]; then [ -x "$TICKET_DEV_FFMPEG" ] && echo "$TICKET_DEV_FFMPEG"; return; fi
+	if command -v ffmpeg >/dev/null 2>&1 && ffmpeg -hide_banner -encoders 2>/dev/null | grep -q libvpx-vp9; then command -v ffmpeg; return; fi
+	set +f
+	for d in "${PLAYWRIGHT_BROWSERS_PATH:-}" "$HOME/.cache/ms-playwright" "$HOME/Library/Caches/ms-playwright"; do
+		[ -n "$d" ] && [ -d "$d" ] || continue
+		for f in $(ls -d "$d"/ffmpeg-*/ffmpeg-linux "$d"/ffmpeg-*/ffmpeg-mac 2>/dev/null | sort -r); do
+			[ -x "$f" ] && { set -f; echo "$f"; return; }
+		done
+	done
+	set -f
 }
 
 # Bugs seen while recording: the lines under Findings: (0 when it says none).
@@ -285,7 +309,9 @@ validate)
 			[ -n "$pat" ] || continue
 			grep -F -- "$pat" "$REPORT" | grep -qi 'simulat' || grep -A20 '^Simulated:' "$REPORT" | grep -qF -- "$pat" ||
 				problem "simulated request $pat ($code) is not named under Simulated:"
-		done <"$SIMS"
+		done <<EOF
+$(cat "$SIMS" 2>/dev/null)
+EOF
 		if [ -s "$SIMS" ] && grep -Eqi '^Simulated:[[:space:]]*none' "$REPORT"; then problem "Simulated: none, but states were simulated"; fi
 	fi
 	# Bugs seen while recording are reported to the developer, never left out.
@@ -331,8 +357,45 @@ export)
 	dest="$dl/$name.webm"
 	k=2
 	while [ -e "$dest" ]; do dest="$dl/$name-$k.webm"; k=$((k + 1)); done
-	cp "$VIDEO" "$dest" || refuse "cannot copy the video to $dl"
+	# Fit GitHub's limit: keep the original when it fits, otherwise up to three tries,
+	# each smaller (720p first, then fewer frames and stronger compression).
+	src=$VIDEO
+	orig=$(bytes "$VIDEO")
+	size=$orig
+	tries=0
+	how="original 1440x900"
+	if [ "$orig" -gt "$LIMIT" ]; then
+		ff=$(find_ffmpeg)
+		if [ -z "$ff" ]; then
+			how="not compressed: no ffmpeg with VP9 found (install ffmpeg yourself; the workflow never installs)"
+		else
+			best=""
+			for t in "1 1152 25 36" "2 1152 15 42" "3 960 12 48"; do
+				set -- $t
+				tries=$1
+				out="$ART/recording-try$1.webm"
+				rm -f "$out"
+				if "$ff" -hide_banner -loglevel error -nostdin -y -i "$VIDEO" -vf "scale=$2:-2" -r "$3" \
+					-c:v libvpx-vp9 -b:v 0 -crf "$4" -deadline good -cpu-used 4 -row-mt 1 -an "$out" </dev/null 2>"$ART/compress.log" && [ -s "$out" ]; then
+					sz=$(bytes "$out")
+					echo "compress_try_$1=${2}px wide, ${3} fps, crf $4: $(mb "$sz")"
+					if [ -z "$best" ] || [ "$sz" -lt "$size" ]; then best=$out; size=$sz; how="compressed (try $1 of 3: ${2}px wide, ${3} fps, crf $4)"; fi
+					[ "$sz" -le "$LIMIT" ] && break
+				else
+					echo "compress_try_$1=FAILED ($(tail -n 1 "$ART/compress.log" 2>/dev/null | cut -c1-120))"
+				fi
+			done
+			[ -z "$best" ] || src=$best
+		fi
+	fi
+	cp "$src" "$dest" || refuse "cannot copy the video to $dl"
 	echo "exported=$dest"
+	echo "size=$(mb "$size") ($how; original $(mb "$orig"), limit $(mb "$LIMIT"))"
+	if [ "$size" -gt "$LIMIT" ]; then
+		echo "size_check=OVER: still $(mb "$size") after $tries compression tries; GitHub refuses attachments over $(mb "$LIMIT"). Tell the developer: shorten the recording (fewer or shorter scenes) and record again, or attach it another way"
+	else
+		echo "size_check=OK"
+	fi
 	nf=$(findings)
 	[ "$nf" -eq 0 ] || echo "findings=$nf bug(s) seen while recording: tell the developer first, before the video (Findings: in $REPORT)"
 	echo "next=drag it into the PR editor in place of the [Test Recording to be added] line; if GitHub shows a link instead of a player, put the bare user-attachments URL on its own line (untested)"

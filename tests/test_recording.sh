@@ -203,6 +203,78 @@ out=$(r export 2>&1)
 assert_eq "$?" "1" "an incomplete recording is not exported"
 assert_eq "$(git -C "$P" status --porcelain | grep -v '^?? .claude/')" "" "nothing written into the repository"
 
+describe "export fits GitHub's limit: original kept when small, else up to 3 smaller tries"
+FF="$TEST_TMP/bin/ffmpeg-stub"
+cat >"$FF" <<'EOF'
+#!/usr/bin/env bash
+# stub: logs the call; writes an output whose size depends on the crf (FF_SIZE_<crf>)
+{ printf 'ff'; for a in "$@"; do printf ' [%s]' "$a"; done; echo; } >>"$FF_LOG"
+[ "${FF_FAIL:-0}" = 1 ] && { echo "Error while encoding" >&2; exit 1; }
+crf=""; prev=""; for a in "$@"; do [ "$prev" = -crf ] && crf=$a; prev=$a; out=$a; done
+eval "n=\${FF_SIZE_$crf:-50}"
+head -c "$n" /dev/zero >"$out"
+EOF
+chmod +x "$FF"
+export TICKET_DEV_FFMPEG="$FF" FF_LOG="$TEST_TMP/ff.log" TICKET_DEV_VIDEO_LIMIT_BYTES=1000
+good_report >"$ART/recording.md"
+ffcalls() { _n=$(grep -c '^ff' "$FF_LOG" 2>/dev/null); echo "${_n:-0}"; }
+dlsize() { wc -c <"$(kv exported "$1")" | tr -d ' '; }
+
+head -c 800 /dev/zero >"$ART/recording.webm"
+: >"$FF_LOG"
+out=$(r export)
+assert_eq "$(ffcalls)" "0" "a video under the limit is not re-encoded"
+assert_contains "$out" "original 1440x900"
+assert_contains "$out" "size_check=OK"
+assert_eq "$(dlsize "$out")" "800" "original bytes exported"
+
+head -c 5000 /dev/zero >"$ART/recording.webm"
+: >"$FF_LOG"
+out=$(FF_SIZE_36=900 r export)
+assert_eq "$(ffcalls)" "1" "first try fits: stop"
+assert_contains "$(cat "$FF_LOG")" "[scale=1152:-2] [-r] [25] [-c:v] [libvpx-vp9] [-b:v] [0] [-crf] [36]" "try 1: 720p VP9"
+assert_contains "$out" "compressed (try 1 of 3: 1152px wide, 25 fps, crf 36)"
+assert_contains "$out" "size_check=OK"
+assert_eq "$(dlsize "$out")" "900" "compressed video exported"
+assert_eq "$(wc -c <"$ART/recording.webm" | tr -d ' ')" "5000" "the original stays in the temp dir"
+
+: >"$FF_LOG"
+out=$(FF_SIZE_36=4000 FF_SIZE_42=2000 FF_SIZE_48=700 r export)
+assert_eq "$(ffcalls)" "3" "three tries"
+assert_contains "$(cat "$FF_LOG")" "[scale=960:-2] [-r] [12]" "try 3: smaller and fewer frames"
+assert_contains "$out" "compress_try_2=1152px wide, 15 fps, crf 42"
+assert_contains "$out" "try 3 of 3"
+assert_contains "$out" "size_check=OK"
+
+: >"$FF_LOG"
+out=$(FF_SIZE_36=4000 FF_SIZE_42=3000 FF_SIZE_48=2000 r export)
+assert_eq "$(ffcalls)" "3" "never more than three tries"
+assert_contains "$out" "size_check=OVER: still 0.0 MB after 3 compression tries" "the developer is told"
+assert_contains "$out" "shorten the recording"
+assert_eq "$(dlsize "$out")" "2000" "the smallest try is exported anyway"
+
+out=$(FF_FAIL=1 r export)
+assert_contains "$out" "compress_try_1=FAILED (Error while encoding)"
+assert_contains "$out" "size_check=OVER"
+assert_eq "$(dlsize "$out")" "5000" "the original when every try failed"
+
+out=$(TICKET_DEV_FFMPEG="$TEST_TMP/none/ffmpeg" r export)
+assert_contains "$out" "not compressed: no ffmpeg with VP9 found"
+assert_contains "$out" "size_check=OVER"
+assert_no_file "$TEST_TMP/home/.cache/ms-playwright" "nothing installed"
+if PATH=/usr/bin:/bin command -v ffmpeg >/dev/null 2>&1; then
+	echo "  (skipped: ffmpeg on /usr/bin; the Playwright copy is the fallback)"
+else
+	mkdir -p "$HOME/.cache/ms-playwright/ffmpeg-1011" "$HOME/.cache/ms-playwright/ffmpeg-1013"
+	cp "$FF" "$HOME/.cache/ms-playwright/ffmpeg-1011/ffmpeg-linux"
+	cp "$FF" "$HOME/.cache/ms-playwright/ffmpeg-1013/ffmpeg-linux"
+	: >"$FF_LOG"
+	out=$(TICKET_DEV_FFMPEG= FF_SIZE_36=900 PATH="$TEST_TMP/bin:/usr/bin:/bin" r export)
+	assert_contains "$out" "size_check=OK" "Playwright's own ffmpeg is used when none is on PATH"
+	assert_eq "$(ffcalls)" "1" "one try"
+fi
+unset TICKET_DEV_FFMPEG TICKET_DEV_VIDEO_LIMIT_BYTES
+
 describe "guard: recording belongs to the browser verifier, export to the orchestrator"
 G="$SCRIPTS/guard.sh"
 gd() { (cd "$P" && bash "$G" "$1" --command "$2" >/dev/null 2>&1); }

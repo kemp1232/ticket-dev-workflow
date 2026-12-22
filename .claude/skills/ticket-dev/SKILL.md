@@ -157,7 +157,7 @@ Review checklist:
 | AC2 <criterion> | MET, no test | diff src/y.js:9-12 | read the diff |
 Not covered by automated tests (check by hand): ... | none
 Pull request: Draft PR #N <url> (<target> <- <branch>, verified on GitHub) | PARTIAL: commit <sha> | FAILED, push SUCCESS | FAILED, PR FAILED - reason; retry: <command> | not published: --no-pr | plan only | status not DONE | publish=off | unavailable - reason
-Recording: (only with test recordings on) bugs seen while recording first, then ~/Downloads/<file>.webm to drag onto the PR's [Test Recording to be added] line, scenes, not shown, simulated, cosmetic (references/pr-recording.md) | none - reason
+Recording: (only with test recordings on) bugs seen while recording first, then a size over 10 MB after 3 compression tries, then ~/Downloads/<file>.webm to drag onto the PR's [Test Recording to be added] line, scenes, not shown, simulated, cosmetic (references/pr-recording.md) | none - reason
 Benchmark: run <run> recorded | off. If your review finds a problem: `feedback.sh add --run <run> --category <category> --note "..."` (or tell me here)
 Assumptions: ...
 Risks and follow-ups: ...
